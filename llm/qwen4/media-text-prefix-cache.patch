@@ -1,0 +1,288 @@
+diff --git a/core/qwen4_token_frames.h b/core/qwen4_token_frames.h
+index 569cd7f..9c55d66 100644
+--- a/core/qwen4_token_frames.h
++++ b/core/qwen4_token_frames.h
+@@ -3,7 +3,7 @@
+ #include "qwen4_sealed.h"
+ #include <cstdint>
+ #include <limits>
+-#include <vector>
++#include <span>
+ 
+ namespace rad {
+ 
+@@ -26,7 +26,7 @@ struct Qwen4FrameGrammar {
+ // The input is anchored at the beginning of a Qwen4 transcript. A frame begins
+ // there or after an end token and its single newline. Another start cancels an
+ // incomplete body. A trailer never seals any part of a still-open final frame.
+-inline SealedRuns qwen4_token_frames(const std::vector<int32_t>& ids,
++inline SealedRuns qwen4_token_frames(std::span<const int32_t> ids,
+                                     const Qwen4FrameGrammar& grammar = {}) {
+     SealedRuns runs;
+     if (ids.empty() || ids.size() > size_t(std::numeric_limits<int32_t>::max() - qwen4_frame_alignment))
+diff --git a/core/sched/scheduler.cpp b/core/sched/scheduler.cpp
+index 3b72d35..b2835ac 100644
+--- a/core/sched/scheduler.cpp
++++ b/core/sched/scheduler.cpp
+@@ -731,12 +731,40 @@ void Scheduler::wake() {
+     wake_cv_.notify_all();
+ }
+ 
++static SealedRuns derive_prefill_ranges(std::span<const int32_t> tokens,
++                                       const mm::PromptMedia* media, bool embed = false) {
++    if (!sealed_input_enabled() || embed) return {};
++    if (!media) return qwen4_token_frames(tokens);
++    if (media->items.empty() || media->rope.empty()) return {};
++
++    size_t placement_end = 0;
++    for (const auto& placed : media->items) {
++        if (!placed.item || placed.tok < 0 || (size_t)placed.tok < placement_end ||
++            (size_t)placed.tok > tokens.size() || placed.item->expand.empty() ||
++            placed.item->expand.size() > tokens.size() - (size_t)placed.tok)
++            return {};
++        placement_end = (size_t)placed.tok + placed.item->expand.size();
++    }
++    int64_t run_end = 0;
++    for (const auto& run : media->rope.runs) {
++        if (run.tok < run_end || run.n <= 0 || run.item < 0 || (size_t)run.item >= media->items.size())
++            return {};
++        const auto& placed = media->items[(size_t)run.item];
++        run_end = (int64_t)run.tok + run.n;
++        if (run.tok < placed.tok || (size_t)(run_end - placed.tok) > placed.item->expand.size())
++            return {};
++    }
++
++    // Only frames closed before the first expansion retain the original text
++    // arithmetic. Stop at its start, including delimiters before any encoder rows.
++    return qwen4_token_frames(tokens.first((size_t)media->items.front().tok));
++}
++
+ int Scheduler::add_locked(std::unique_ptr<Request> r) {
+     if (!r) return RAD_E_INVAL;
+     if (r->prompt.empty()) return RAD_E_INVAL;
+     if (by_id_.count(r->id)) return RAD_E_DUPLICATE;
+-    r->sealed_runs = sealed_input_enabled() && !r->embed && !r->media
+-        ? qwen4_token_frames(r->prompt) : SealedRuns{};
++    r->sealed_runs = derive_prefill_ranges(r->prompt, r->media.get(), r->embed);
+     // Parcels and streamed P2P chunks carry token IDs without per-tile math provenance.
+     // An exporter must never publish tagged state into their token-only namespace.
+     // An importer with tags can compute its prompt locally through the normal cache lookup.
+@@ -1037,7 +1065,7 @@ int Scheduler::preview_prefix(const std::vector<int32_t>& tokens, PrefixPreview*
+     /* Exact resume without checkpoints uses the step quantum grid, with origin zero. Resolve
+      * the tier counts on that grid alongside the match so a mixed tail is excluded correctly. */
+     const int64_t reuse_grid = geo_.exact && !geo_.checkpoints() ? geo_.grid : 0;
+-    const auto runs = sealed_input_enabled() && !media ? qwen4_token_frames(tokens) : SealedRuns{};
++    const auto runs = derive_prefill_ranges(tokens, media);
+     const int status = pc_->preview(tokens, out, reuse_grid, cfg_.checkpoint_response_end ? label : std::string{},
+                                     runs, media);
+     if (status < 0) return status;
+@@ -1064,8 +1092,7 @@ std::shared_ptr<DiskPrefixProbe> Scheduler::disk_prefix_probe(Request& request)
+     if (hit_holes_trunk_ || (hit_needs_window_ && !kv_->has_window_snapshot()))
+         return std::make_shared<DiskPrefixProbe>();
+     const int64_t reuse_grid = geo_.exact && !geo_.checkpoints() ? geo_.grid : 0;
+-    request.sealed_runs = sealed_input_enabled() && !request.embed && !request.media
+-        ? qwen4_token_frames(request.prompt) : SealedRuns{};
++    request.sealed_runs = derive_prefill_ranges(request.prompt, request.media.get(), request.embed);
+     return pc_->disk_prefix_probe(request, reuse_grid, cfg_.checkpoint_response_end);
+ }
+ 
+diff --git a/tests/mem_test.cpp b/tests/mem_test.cpp
+index 7ccecc3..81b6e10 100644
+--- a/tests/mem_test.cpp
++++ b/tests/mem_test.cpp
+@@ -8334,6 +8334,43 @@ TEST(image_preview_matches_admission_checkpoints_before_and_after_the_picture) {
+     CHECK_EQ(hit.n_linear_tokens, 64);
+ }
+ 
++TEST(qwen4_media_prefix_keeps_tagged_text_checkpoints_reusable) {
++    Fixture f;
++    REQUIRE_EQ(f.build(), RAD_OK);
++    f.pc.set_policy(std::make_unique<KeepAll>());
++    PCBinding<PrefixCache> cache(&f.pc);
++    auto tokens = tok_run(100, 353);
++    std::fill(tokens.begin() + 256, tokens.begin() + 288, 42);
++    auto text = turn(1, {tokens.begin(), tokens.begin() + 256}, {});
++    text.sealed_runs = {{64, 192}};
++    const int32_t text_slot = serve_turn(f, cache, text, 256);
++    REQUIRE(text_slot >= 0);
++
++    auto follow = turn(2, tokens, {}, one_picture(256, 32, 11));
++    follow.sealed_runs = text.sealed_runs;
++    auto check = [&](const Request& r, int64_t expected, int32_t slot) {
++        PrefixPreview preview;
++        CHECK_OK(cache.preview(r.prompt, &preview, 64, {}, r.sealed_runs, r.media.get()));
++        CHECK_EQ(preview.memory_matched_tokens, expected);
++        const auto hit = cache.lookup(r, nullptr, nullptr);
++        CHECK_EQ(hit.n_linear_tokens, expected);
++        CHECK_EQ(hit.checkpoint_slot, slot);
++    };
++    check(follow, 256, text_slot);
++    auto plain = follow;
++    plain.sealed_runs.clear();
++    check(plain, 0, -1);
++    CHECK_EQ(cache.lookup(plain, nullptr, nullptr).n_attn_tokens, 64);
++
++    const int32_t picture_slot = serve_turn(f, cache, follow, 320);
++    REQUIRE(picture_slot >= 0);
++    auto retained = turn(3, tokens, {}, one_picture(256, 32, 11));
++    retained.sealed_runs = follow.sealed_runs;
++    check(retained, 320, picture_slot);
++    retained.media = one_picture(256, 32, 12);
++    check(retained, 256, text_slot);
++}
++
+ /* Runtime LoRA: KV written under an adapter is keyed by its load's uid from the first block on, so
+  * a base request and a request through another load (the same adapter reloaded included) share
+  * nothing with it, and the base's own keys are those of an engine without adapters. */
+@@ -10424,6 +10461,7 @@ TEST(qwen4_disk_reopen_resolves_raw_and_tagged_snapshots_of_identical_tokens) {
+     REQUIRE_EQ(reopened.open(cfg), RAD_OK);
+     REQUIRE_EQ(reopened.boot_blocks().size(), 24u);
+     REQUIRE_EQ(reopened.boot_ckpts().size(), 2u);
++    cache.set_tiers(&restored.t);
+     const uint64_t now = rad_mono_ns();
+     for (const auto& block : reopened.boot_blocks()) {
+         cache.adopt_disk_entry(bhk(block.key), bhk(block.parent), block.tokens, block.n_tok, now);
+@@ -10432,10 +10470,23 @@ TEST(qwen4_disk_reopen_resolves_raw_and_tagged_snapshots_of_identical_tokens) {
+     for (const auto& ck : reopened.boot_ckpts()) cache.adopt_disk_ckpt(bhk(ck.key), ck.pos, now, bhk(ck.semantic));
+     cache.adopt_disk_done();
+     reopened.release_boot();
+-    cache.set_tiers(&restored.t);
+     cache.set_disk(&reopened);
+     restored.t.set_disk(&reopened);
+ 
++    PCBinding<PrefixCache> binding(&cache);
++    auto image = tagged;
++    image.media = one_picture(128, 32, 27);
++    PrefixPreview preview;
++    CHECK_OK(binding.preview(image.prompt, &preview, 64, {}, image.sealed_runs, image.media.get()));
++    CHECK_EQ(preview.disk_saved_tokens, 128);
++    auto probe = binding.disk_prefix_probe(image, 64, false);
++    CHECK_EQ(restored.t.disk_saved_tokens(*probe), 128);
++    image.media = one_picture(96, 32, 27);
++    CHECK_OK(binding.preview(image.prompt, &preview, 64, {}, image.sealed_runs, image.media.get()));
++    CHECK_EQ(preview.disk_saved_tokens, 0);
++    probe = binding.disk_prefix_probe(image, 64, false);
++    CHECK_EQ(restored.t.disk_saved_tokens(*probe), 0);
++
+     auto follow = turn(53, ids, {});
+     for (int version = 0; version <= 2; ++version) {
+         if (version == 1) follow.sealed_runs = {{64, 192}};
+diff --git a/tests/sched_test.cpp b/tests/sched_test.cpp
+index adec600..373dddb 100644
+--- a/tests/sched_test.cpp
++++ b/tests/sched_test.cpp
+@@ -5,6 +5,7 @@
+ #include "rad_test.h"
+ 
+ #include "mm/processor.h"
++#include "qwen4_token_frames.h"
+ #include "sched/mtp_couple_bind.h"
+ #include "sched/scheduler.h"
+ #include "sched/advance_impl.h"
+@@ -11053,6 +11054,106 @@ TEST(sealed_segmented_prefill_preserves_outer_chunks_and_inserts_only_semantic_c
+     f.commit_plain();
+ }
+ 
++TEST(qwen4_media_prefix_uses_closed_text_runs_in_all_scheduler_paths) {
++    if (!sealed_input_enabled()) { radtest::skip("segmented mode disabled"); return; }
++
++    struct Cache : FakePC {
++        mutable SealedRuns preview_runs, endpoint_runs, disk_runs;
++        mutable const mm::PromptMedia* preview_media = nullptr;
++        mutable const mm::PromptMedia* endpoint_media = nullptr;
++        int preview(const std::vector<int32_t>&, PrefixPreview*, int64_t, const std::string&,
++                    const SealedRuns& runs, const mm::PromptMedia* media) const override {
++            preview_runs = runs;
++            preview_media = media;
++            return RAD_OK;
++        }
++        int64_t preview_response_end(const std::string&, const std::vector<int32_t>&, bool*,
++                                     const SealedRuns& runs, const mm::PromptMedia* media) const override {
++            endpoint_runs = runs;
++            endpoint_media = media;
++            return 0;
++        }
++        std::shared_ptr<DiskPrefixProbe> disk_prefix_probe(const Request& r, int64_t, bool) const override {
++            disk_runs = r.sealed_runs;
++            return std::make_shared<DiskPrefixProbe>();
++        }
++    } cache;
++    Fixture f(4096, 64, 3072, 8192);
++    f.prog.meta.arch_id = "qwen4exp";
++    f.prog.meta.n_vocab = 248077;
++    f.prog.encoder.modalities = RAD_MM_IMAGE;
++    f.prog.encoder.n_embd = 4;
++    f.prog.encoder.patch_dim = 4;
++    f.prog.encoder.merge = 1;
++    f.prog.encoder.max_patches = 1024;
++    f.cfg.max_seqs = 1;
++    f.cfg.checkpoint_interval = 4096;
++    f.cfg.prefill_tail_snapshot = false;
++    f.cfg.checkpoint_response_end = true;
++    cache.kv = &f.kv;
++    cache.groups = f.pc.groups;
++    const std::vector<BatchBuilder::RankIO> ranks = {{0, nullptr, &f.prog}};
++    REQUIRE_EQ(f.sch.init(f.prog, f.cfg, &f.kv, &cache, ranks), RAD_OK);
++
++    const Qwen4FrameGrammar grammar;
++    const auto make_request = [&](int image_row) {
++        auto req = with_run(f, 4608, image_row, 32, mm::Kind::Image);
++        auto frame = [&](int first, int last) {
++            req->prompt[first] = grammar.start;
++            req->prompt[first + 1] = grammar.user;
++            req->prompt[first + 2] = grammar.newline;
++            req->prompt[last] = grammar.end;
++            req->prompt[last + 1] = grammar.newline;
++        };
++        frame(0, 2130);
++        frame(2132, 4400);
++        auto& placed = req->media->items.front();
++        placed.item->expand.assign(req->prompt.begin() + placed.tok,
++                                   req->prompt.begin() + image_row + 33);
++        return req;
++    };
++    const auto check_paths = [&](std::unique_ptr<Request> req, const SealedRuns& expected) {
++        const auto* media = req->media.get();
++        PrefixPreview preview;
++        CHECK_OK(f.sch.preview_prefix(req->prompt, &preview, "coherence-" + std::string(64, 'a'), media));
++        CHECK(cache.preview_runs == expected);
++        CHECK(cache.preview_media == media);
++        CHECK(cache.endpoint_runs == expected);
++        CHECK(cache.endpoint_media == media);
++        REQUIRE(f.sch.disk_prefix_probe(*req));
++        CHECK(cache.disk_runs == expected);
++        req->sealed_runs.clear();
++        const uint64_t id = f.add(std::move(req));
++        REQUIRE(id != 0);
++        REQUIRE(f.sch.find(id) != nullptr);
++        CHECK(f.sch.find(id)->sealed_runs == expected);
++    };
++
++    check_paths(make_request(2450), {{1024, 2048}});
++    const auto* batch = f.step_req();
++    REQUIRE(batch != nullptr);
++    REQUIRE_EQ(batch->n_tok, 3072);
++    REQUIRE(batch->mm_embd != nullptr);
++    const auto* segments = batch->qwen4_gdn_segments;
++    REQUIRE(segments != nullptr);
++    REQUIRE_EQ(segments->run_count, 3);
++    const std::vector<int32_t> bounds{0, 1024, 2048, 3072}, modes{0, 1, 0};
++    CHECK(std::equal(bounds.begin(), bounds.end(), segments->cu_h));
++    CHECK(std::equal(modes.begin(), modes.end(), segments->mode_h));
++    f.commit_plain();
++
++    auto text = make_request(2450);
++    text->media.reset();
++    check_paths(std::move(text), {{1024, 2048}, {3072, 4096}});
++    check_paths(make_request(2070), {});
++    auto outside = make_request(2450);
++    outside->media->items.front().tok = (int32_t)outside->prompt.size();
++    check_paths(std::move(outside), {});
++    auto overlap = make_request(2450);
++    overlap->media->rope.runs.front().tok = 1024;
++    check_paths(std::move(overlap), {});
++}
++
+ TEST(sealed_segment_sidecar_tracks_unaligned_resumes_and_an_internal_stock_checkpoint) {
+     if (!sealed_input_enabled()) { radtest::skip("segmented mode disabled"); return; }
+     Fixture f;

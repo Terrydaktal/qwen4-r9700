@@ -1,0 +1,241 @@
+diff --git a/core/server/oai.cpp b/core/server/oai.cpp
+index 64dbbf4..6a3fe8b 100644
+--- a/core/server/oai.cpp
++++ b/core/server/oai.cpp
+@@ -2409,6 +2409,9 @@ static int parse_chat_object(json b, const OaiDeps& d, const OaiLimits& lim,
+      * parse_thinking's template defaults. */
+     if (!rfmt.empty()) opt.reasoning_format = rfmt;
+ 
++    const bool observe_prefill = !cache_preview && opt.add_generation_prompt && out->stream &&
++                                 out->include_usage && out->n == 1;
++    const size_t attached_images = observe_prefill ? tool_image_sidecar_size(messages) : 0;
+     std::vector<std::pair<MediaKind, std::vector<uint8_t>>> media;
+     RAD_TRY(lower_content_parts(messages, d, lim, &media, err, cache_preview));
+ 
+@@ -2523,8 +2526,8 @@ static int parse_chat_object(json b, const OaiDeps& d, const OaiLimits& lim,
+         RAD_DEBUG("chat: generation prompt of %zu bytes; the history ends at token %lld of %zu",
+                   render.generation_prompt.size(), (long long)p.history_end, p.tokens.size());
+     }
+-    if (!cache_preview && opt.add_generation_prompt && out->stream && out->include_usage && out->n == 1)
+-        p.prefill = prefill_ranges(messages, render, *d.tok, p);
++    if (observe_prefill)
++        p.prefill = prefill_ranges(messages, render, *d.tok, p, attached_images);
+     RAD_TRY(clamp_max_tokens(p.tokens.size(), lim, "messages", out, err));
+     out->prompts.push_back(std::move(p));
+     return RAD_OK;
+diff --git a/core/server/prefill.cpp b/core/server/prefill.cpp
+index 5b15be0..c495d70 100644
+--- a/core/server/prefill.cpp
++++ b/core/server/prefill.cpp
+@@ -18,6 +18,8 @@
+     std::string id, content;
+     size_t start = 0, end = 0;
+ };
++
++constexpr std::string_view tool_image_title = "Attached image(s) from tool result:";
+ 
+ std::string_view text_field(const Json& value, const char* key) {
+     const auto it = value.find(key);
+@@ -105,17 +107,65 @@
+     return spans;
+ }
+ 
++/* Match the tokenized closing text and each of the final media expansions backwards. The
++ * earlier historical images are outside this walk. Positions include any prepended BOS. */
++bool rewind_tool_images(const ITokenizer& tokenizer, const PromptInput& prompt, std::string_view rendered,
++                        size_t marker_end, size_t n_images, size_t* n_media, size_t* at, size_t* token) {
++    for (size_t i = 0; i < n_images; ++i) {
++        const auto& media = prompt.media->items[--*n_media];
++        if (!media.item || media.tok < 0 || media.item->expand.empty()) return false;
++        const auto start = static_cast<size_t>(media.tok);
++        const auto& expand = media.item->expand;
++        if (start > *token || expand.size() > *token - start) return false;
++        while (*token > start + expand.size()) {
++            const auto bytes = tokenizer.token_bytes(prompt.tokens[--*token]);
++            if (bytes.empty() || !eat(rendered, at, bytes)) return false;
++        }
++        if (*at != marker_end || !eat(rendered, at, RAD_MEDIA_MARKER) ||
++            !std::equal(expand.begin(), expand.end(), prompt.tokens.begin() + start)) return false;
++        marker_end = *at;
++        *token = start;
++    }
++    return true;
++}
++
+ }  // namespace
+ 
++size_t tool_image_sidecar_size(const Json& messages) {
++    if (!messages.is_array() || messages.size() < 3 || text_field(messages.back(), "role") != "user" ||
++        text_field(messages[messages.size() - 2], "role") != "tool") return 0;
++    const auto parts = messages.back().find("content");
++    if (parts == messages.back().end() || !parts->is_array() || parts->size() < 2 ||
++        text_field(parts->front(), "type") != "text" || text_field(parts->front(), "text") != tool_image_title)
++        return 0;
++    for (auto part = parts->begin() + 1; part != parts->end(); ++part) {
++        const auto url = part->find("image_url");
++        if (text_field(*part, "type") != "image_url" || url == part->end() ||
++            !text_field(*url, "url").starts_with("data:image/")) return 0;
++    }
++    return parts->size() - 1;
++}
++
+ PrefillAttribution prefill_ranges(const Json& messages, const ChatRender& render,
+-                                  const ITokenizer& tokenizer, const PromptInput& prompt) {
++                                  const ITokenizer& tokenizer, const PromptInput& prompt,
++                                  size_t attached_images) {
+     if (!messages.is_array() || messages.empty() || render.generation_prompt.empty()) return {};
+     const std::string_view rendered = render.prompt;
+     size_t prior = messages.size(), at = rendered.size();
+     if (!eat(rendered, &at, render.generation_prompt)) return {};
+ 
++    size_t marker_end = 0;
++    if (attached_images) {
++        if (!eat(rendered, &at, "<|im_end|>\n")) return {};
++        marker_end = at;
++        for (size_t i = 0; i < attached_images; ++i)
++            if (!eat(rendered, &at, RAD_MEDIA_MARKER)) return {};
++        if (!eat(rendered, &at, tool_image_title) || !eat(rendered, &at, "<|im_start|>user\n")) return {};
++    }
++    if (attached_images) --prior;
++
+     std::vector<ContentSpan> queries;
+-    if (text_field(messages.back(), "role") == "user") {
++    if (!attached_images && text_field(messages.back(), "role") == "user") {
+         queries = match_frames(messages, "user", rendered, &prior, &at);
+         if (queries.empty()) return {};
+     }
+@@ -129,12 +179,16 @@
+     const size_t first_frame = at;
+     at = rendered.size();
+     size_t first_token = prompt.tokens.size();
++    size_t n_media = prompt.media ? prompt.media->items.size() : 0;
++    if (attached_images > n_media ||
++        (attached_images && !rewind_tool_images(tokenizer, prompt, rendered, marker_end, attached_images,
++                                               &n_media, &at, &first_token))) return {};
+     std::vector<size_t> offsets{at};
+-    // tokenize_with_media encodes the final text segment after the last expansion.
+-    // Its positions are absolute in the admitted prompt, including any leading BOS.
++    // The tool text is contiguous up to the first attachment. Stop at the
++    // last historical expansion, leaving the history out of this batch.
+     size_t text_begin = 0;
+-    if (prompt.media && !prompt.media->items.empty()) {
+-        const auto& last = prompt.media->items.back();
++    if (n_media) {
++        const auto& last = prompt.media->items[n_media - 1];
+         text_begin = last.tok + last.item->expand.size();
+     }
+     while (at > first_frame && first_token > text_begin) {
+diff --git a/core/server/prefill.h b/core/server/prefill.h
+index 3268988..f59c3a7 100644
+--- a/core/server/prefill.h
++++ b/core/server/prefill.h
+@@ -27,9 +27,13 @@
+     size_t suffix = 0;  // Tokens from the first following user frame through the generation prompt.
+ };
+ 
++/* Recognize the Pi attachment message before media lowering discards the wire part types. */
++size_t tool_image_sidecar_size(const Json& messages);
++
+ /* Match wire messages to spans of the rendered prompt, using only its actual token IDs. */
+ PrefillAttribution prefill_ranges(const Json& messages, const ChatRender& render,
+-                                  const ITokenizer& tokenizer, const PromptInput& prompt);
++                                  const ITokenizer& tokenizer, const PromptInput& prompt,
++                                  size_t attached_images = 0);
+ void add_prefill_receipts(const PromptInput& prompt, const Sink& sink, UsageOut* usage);
+ Json request_timing(const OaiRequest& request, const Sink& sink, int64_t final_usage_ns);
+ std::string prefill_usage_chunk(const OaiRequest& request, const UsageOut& usage);
+diff --git a/tests/prefill_test.cpp b/tests/prefill_test.cpp
+index 321d024..ae28089 100644
+--- a/tests/prefill_test.cpp
++++ b/tests/prefill_test.cpp
+@@ -362,6 +362,90 @@
+ 
+     prompt.tokens.back() = 4096; // This ID has no bytes in the fake vocabulary.
+     CHECK(prefill_ranges(messages, render, tok, prompt).ranges.empty());
++}
++
++TEST(tool_prefill_counts_verified_image_sidecars) {
++    struct RenderedChat : FakeChatTemplate {
++        std::string history;
++        int apply(const Json&, const Json&, const ChatRenderOptions&, ChatRender* out,
++                  std::string*) const override {
++            out->generation_prompt = "<|im_start|>assistant\n";
++            out->prompt = history + out->generation_prompt;
++            return RAD_OK;
++        }
++    } chat;
++    Fixture f;
++    FakeMultimodal mm;
++    mm.expand = {9001, 9002, 9003};
++    OaiDeps deps = f.odeps();
++    deps.chat = &chat;
++    deps.mm = &mm;
++    auto limits = f.limits();
++    limits.allow_image = true;
++    f.tok.add_bos = true;
++
++    const Json image = {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AAAA"}}}};
++    const Json title = {{"type", "text"}, {"text", "Attached image(s) from tool result:"}};
++    Json body = {{"stream", true}, {"stream_options", {{"include_usage", true}}}, {"messages", Json::array({
++        {{"role", "user"}, {"content", Json::array({image})}},
++        {{"role", "assistant"}, {"tool_calls", Json::array({{{"id", "one"}}, {{"id", "two"}}})}},
++        {{"role", "tool"}, {"tool_call_id", "one"}, {"content", "ABC"}},
++        {{"role", "tool"}, {"tool_call_id", "two"}, {"content", "D"}},
++        {{"role", "user"}, {"content", Json::array({title, image, image})}},
++    })}};
++    const std::string history = "<|im_start|>user\n" RAD_MEDIA_MARKER "<|im_end|>\n"
++                                "<|im_start|>assistant\ncall<|im_end|>\n";
++    const auto tool_text = tool_frame("ABC") + tool_frame("D");
++    const std::string attachment = "<|im_start|>user\nAttached image(s) from tool result:"
++                                   RAD_MEDIA_MARKER RAD_MEDIA_MARKER "<|im_end|>\n";
++    chat.history = history + tool_text + attachment;
++    OaiRequest req;
++    ApiError err;
++    REQUIRE_EQ(parse_chat_request(body.dump(), deps, limits, &req, &err), RAD_OK);
++    REQUIRE_EQ(req.prompts.size(), (size_t)1);
++    auto& prompt = req.prompts.front();
++    REQUIRE(prompt.media);
++    REQUIRE_EQ(prompt.media->items.size(), (size_t)3);
++    REQUIRE_EQ(prompt.prefill.ranges.size(), (size_t)2);
++    // The fixture tokenizer supplies one ID per byte plus the inserted BOS.
++    // Replace the historical marker bytes with its three admitted image tokens.
++    const size_t expected_prefix = 1 + history.size() - std::string_view(RAD_MEDIA_MARKER).size() + mm.expand.size();
++    CHECK_EQ(prompt.prefill.prefix, expected_prefix);
++    const auto picture = prompt.media->items[1].tok;
++    const auto total = static_cast<int32_t>(prompt.tokens.size());
++    const int32_t after_first_result_byte = static_cast<int32_t>(
++        expected_prefix + std::string_view("<|im_start|>tool\nA").size());
++    for (const int32_t cached : {0, after_first_result_byte, picture + 1, total}) {
++        Sink sink(16);
++        sink.mark_admitted();
++        sink.set_prompt_stats(total, cached);
++        UsageOut usage;
++        add_prefill_receipts(prompt, sink, &usage);
++        const auto& detail = usage.tool_prefill;
++        REQUIRE(detail.is_object());
++        REQUIRE(usage.query_prefill.is_null());
++        const int32_t prefix = cached == 0 ? static_cast<int32_t>(expected_prefix) : 0;
++        const int32_t one = cached == 0 ? 3 : cached < picture ? 2 : 0;
++        const int32_t two = cached < picture ? 1 : 0;
++        check_tool(detail.at("tools")[0], "one", one);
++        check_tool(detail.at("tools")[1], "two", two);
++        CHECK_EQ(detail.value("prefix_tokens", 0), prefix);
++        CHECK_EQ(detail.at("total_tokens").get<int32_t>(), total - cached);
++        CHECK_EQ(detail.at("shared_tokens").get<int32_t>(), total - cached - prefix - one - two);
++        CHECK_EQ(detail.contains("prefill_started_ms"), cached != total);
++    }
++
++    // A real user image after a batch has its own title. A mismatched renderer
++    // cannot attribute a wire attachment to a different rendered suffix either.
++    chat.history = history + tool_text + "<|im_start|>user\nUser picture:"
++                   RAD_MEDIA_MARKER RAD_MEDIA_MARKER "<|im_end|>\n";
++    OaiRequest changed_render;
++    REQUIRE_EQ(parse_chat_request(body.dump(), deps, limits, &changed_render, &err), RAD_OK);
++    CHECK(changed_render.prompts.front().prefill.ranges.empty());
++    body["messages"].back()["content"][0]["text"] = "User picture:";
++    OaiRequest user_image;
++    REQUIRE_EQ(parse_chat_request(body.dump(), deps, limits, &user_image, &err), RAD_OK);
++    CHECK(user_image.prompts.front().prefill.ranges.empty());
+ }
+ 
+ TEST(prefill_receipts_partition_mixed_tool_and_user_frames_at_cache_boundaries) {

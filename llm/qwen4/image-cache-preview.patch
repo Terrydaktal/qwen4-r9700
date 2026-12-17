@@ -1,0 +1,492 @@
+diff --git a/core/mem/prefix.h b/core/mem/prefix.h
+index 8070652..6e87013 100644
+--- a/core/mem/prefix.h
++++ b/core/mem/prefix.h
+@@ -324,7 +324,7 @@ public:
+                                  bool* host_mirror = nullptr, const std::vector<MMContentKey>& keys = {},
+                                  const SealedRuns& runs = {}) const;
+ 
+-    /* Inspect the text-only base model's indexed prefix, with no touches or tier transfers. */
++    /* Inspect the indexed prefix and media identities without touching or transferring pages. */
+     PrefixPreview preview(const std::vector<int32_t>& tokens, int64_t reuse_grid = 0,
+                           const std::vector<MMContentKey>& mm = {}) const;
+     uint64_t preview_revision() const;
+diff --git a/core/sched/mem_iface.h b/core/sched/mem_iface.h
+index e2e3d14..b6c8269 100644
+--- a/core/sched/mem_iface.h
++++ b/core/sched/mem_iface.h
+@@ -243,7 +243,8 @@ struct IPrefixCache {
+         return lookup(r, nullptr, nullptr);
+     }
+     virtual int preview(const std::vector<int32_t>&, PrefixPreview*, int64_t,
+-                        const std::string& = {}, const SealedRuns& = {}) const {
++                        const std::string& = {}, const SealedRuns& = {},
++                        const mm::PromptMedia* = nullptr) const {
+         return RAD_E_UNSUPPORTED;
+     }
+     virtual uint64_t preview_revision() const { return 0; }
+@@ -254,7 +255,8 @@ struct IPrefixCache {
+     virtual CacheHit take_response_end(const Request&) { return {}; }
+     virtual bool save_response_end(const Request&, int64_t, int32_t, bool, int64_t) { return false; }
+     virtual void release_response_restore(uint64_t) {}
+-    virtual int64_t preview_response_end(const std::string&, const std::vector<int32_t>&, bool*, const SealedRuns&) const { return 0; }
++    virtual int64_t preview_response_end(const std::string&, const std::vector<int32_t>&, bool*,
++                                         const SealedRuns&, const mm::PromptMedia* = nullptr) const { return 0; }
+     virtual std::shared_ptr<DiskPrefixProbe> disk_prefix_probe(const Request&, int64_t, bool) const {
+         return {};
+     }
+@@ -588,6 +590,19 @@ inline void sealed_math_keys(const SealedRuns& runs, std::vector<MMContentKey>*
+     }
+ }
+ 
++inline void append_media_keys(const mm::PromptMedia* media, std::vector<MMContentKey>* out) {
++    if (!media) return;
++    for (const mm::RopeLayout::Run& run : media->rope.runs) {
++        const mm::Item& it = *media->items[(size_t)run.item].item;
++        MMContentKey k;
++        k.tok_begin = run.tok;
++        k.tok_end = run.tok + run.n;
++        k.hash = it.key_hi ^ (it.key_lo * 0x9e3779b97f4a7c15ull) ^
++                 ((uint64_t)(uint32_t)run.row0 * 0xc2b2ae3d27d4eb4full);
++        out->push_back(k);
++    }
++}
++
+ inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
+                        uint64_t control_vector_salt = 0, bool response_scope = true) {
+     out->clear();
+@@ -618,20 +633,7 @@ inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
+         k.hash = control_vector_salt ^ 0x43455643ull;   /* "CVEC" */
+         out->push_back(k);
+     }
+-    if (!r.media) {
+-        if (response_scope && r.response_end_lineage) response_scope_key(r.session_label, out);
+-        return;
+-    }
+-    const mm::PromptMedia& pm = *r.media;
+-    for (const mm::RopeLayout::Run& run : pm.rope.runs) {
+-        const mm::Item& it = *pm.items[(size_t)run.item].item;
+-        MMContentKey k;
+-        k.tok_begin = run.tok;
+-        k.tok_end = run.tok + run.n;
+-        k.hash = it.key_hi ^ (it.key_lo * 0x9e3779b97f4a7c15ull) ^
+-                 ((uint64_t)(uint32_t)run.row0 * 0xc2b2ae3d27d4eb4full);
+-        out->push_back(k);
+-    }
++    append_media_keys(r.media.get(), out);
+     if (response_scope && r.response_end_lineage) response_scope_key(r.session_label, out);
+ }
+ 
+@@ -655,10 +657,12 @@ struct PCBinding final : IPrefixCache {
+         return m->lookup(r.prompt, mm_, out, cap, r.id);
+     }
+     int preview(const std::vector<int32_t>& tokens, PrefixPreview* out, int64_t reuse_grid,
+-                const std::string& label = {}, const SealedRuns& runs = {}) const override {
++                const std::string& label = {}, const SealedRuns& runs = {},
++                const mm::PromptMedia* media = nullptr) const override {
+         if (!m->enabled()) return RAD_E_UNSUPPORTED;
+         std::vector<MMContentKey> scope;
+         sealed_math_keys(runs, &scope);
++        append_media_keys(media, &scope);
+         *out = m->preview(tokens, reuse_grid, scope);
+         const auto base_count = scope.size();
+         response_scope_key(label, &scope);
+@@ -710,9 +714,10 @@ struct PCBinding final : IPrefixCache {
+     }
+     void release_response_restore(uint64_t id) override { m->release_response_restore(id); }
+     int64_t preview_response_end(const std::string& label, const std::vector<int32_t>& ids, bool* host,
+-                                 const SealedRuns& runs) const override {
++                                 const SealedRuns& runs, const mm::PromptMedia* media = nullptr) const override {
+         std::vector<MMContentKey> keys;
+         sealed_math_keys(runs, &keys);
++        append_media_keys(media, &keys);
+         return m->preview_response_end(label, ids, host, keys, runs);
+     }
+     std::shared_ptr<DiskPrefixProbe> disk_prefix_probe(const Request& r, int64_t reuse_grid, bool response) const override {
+diff --git a/core/sched/scheduler.cpp b/core/sched/scheduler.cpp
+index 7fdabc7..80b04cc 100644
+--- a/core/sched/scheduler.cpp
++++ b/core/sched/scheduler.cpp
+@@ -1028,15 +1028,16 @@ int64_t Scheduler::drop_vram_prefix_cache() {
+ }
+ 
+ int Scheduler::preview_prefix(const std::vector<int32_t>& tokens, PrefixPreview* out,
+-                              const std::string& label) const {
++                              const std::string& label, const mm::PromptMedia* media) const {
+     std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
+     if (!lk.owns_lock()) return RAD_E_STATE;
+     if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
+     /* Exact resume without checkpoints uses the step quantum grid, with origin zero. Resolve
+      * the tier counts on that grid alongside the match so a mixed tail is excluded correctly. */
+     const int64_t reuse_grid = geo_.exact && !geo_.checkpoints() ? geo_.grid : 0;
+-    const auto runs = sealed_input_enabled() ? qwen4_token_frames(tokens) : SealedRuns{};
+-    const int status = pc_->preview(tokens, out, reuse_grid, cfg_.checkpoint_response_end ? label : std::string{}, runs);
++    const auto runs = sealed_input_enabled() && !media ? qwen4_token_frames(tokens) : SealedRuns{};
++    const int status = pc_->preview(tokens, out, reuse_grid, cfg_.checkpoint_response_end ? label : std::string{},
++                                    runs, media);
+     if (status < 0) return status;
+     if (hit_holes_trunk_ || (hit_needs_window_ && !kv_->has_window_snapshot())) {
+         const auto revision = out->revision;
+@@ -1044,7 +1045,7 @@ int Scheduler::preview_prefix(const std::vector<int32_t>& tokens, PrefixPreview*
+         out->revision = revision;
+     } else if (cfg_.checkpoint_response_end && !label.empty()) {
+         bool host = false;
+-        const int64_t tip = pc_->preview_response_end(label, tokens, &host, runs);
++        const int64_t tip = pc_->preview_response_end(label, tokens, &host, runs, media);
+         if (tip > out->memory_matched_tokens) {
+             out->matched_tokens = std::max(out->matched_tokens, tip);
+             out->memory_matched_tokens = tip;
+diff --git a/core/sched/scheduler.h b/core/sched/scheduler.h
+index 3e922e0..63e1cb4 100644
+--- a/core/sched/scheduler.h
++++ b/core/sched/scheduler.h
+@@ -474,7 +474,7 @@ public:
+     }
+     /* A read-only view of the current index. RAD_E_STATE when the step lock is busy. */
+     int preview_prefix(const std::vector<int32_t>& tokens, PrefixPreview* out,
+-                       const std::string& label = {}) const;
++                       const std::string& label = {}, const mm::PromptMedia* media = nullptr) const;
+     uint64_t prefix_preview_revision() const { return pc_ ? pc_->preview_revision() : 0; }
+     std::shared_ptr<DiskPrefixProbe> disk_prefix_probe(Request& request) const;
+     /* Least recently used entries leave VRAM until `enough()` (called under the step lock) holds
+diff --git a/core/server/adapters.h b/core/server/adapters.h
+index f570430..b07e728 100644
+--- a/core/server/adapters.h
++++ b/core/server/adapters.h
+@@ -185,8 +185,8 @@ public:
+ 
+     int64_t reset_prefix_cache() override { return s_->reset_prefix_cache(); }
+     int preview_prefix(const std::vector<int32_t>& tokens, PrefixPreview* out,
+-                       const std::string& label) const override {
+-        return s_->preview_prefix(tokens, out, label);
++                       const std::string& label, const mm::PromptMedia* media) const override {
++        return s_->preview_prefix(tokens, out, label, media);
+     }
+     uint64_t prefix_preview_revision() const override { return s_->prefix_preview_revision(); }
+     int64_t max_in_flight() const override { return s_->max_in_flight(); }
+diff --git a/core/server/iface.h b/core/server/iface.h
+index 5b2069d..fd29b90 100644
+--- a/core/server/iface.h
++++ b/core/server/iface.h
+@@ -204,7 +204,8 @@ public:
+      * cache's references is safe against a running step (blocks a live sequence holds stay
+      * allocated), but it takes the scheduler's lock because a step may be inserting into the map. */
+     virtual int64_t reset_prefix_cache() { return RAD_E_UNSUPPORTED; }
+-    virtual int preview_prefix(const std::vector<int32_t>&, PrefixPreview*, const std::string&) const {
++    virtual int preview_prefix(const std::vector<int32_t>&, PrefixPreview*, const std::string&,
++                               const mm::PromptMedia*) const {
+         return RAD_E_UNSUPPORTED;
+     }
+     virtual uint64_t prefix_preview_revision() const { return 0; }
+diff --git a/core/server/oai.cpp b/core/server/oai.cpp
+index d94b2b6..f04588f 100644
+--- a/core/server/oai.cpp
++++ b/core/server/oai.cpp
+@@ -1641,7 +1641,7 @@ static bool spells_media_marker(const json& v) {
+  * `media` as (kind, bytes) in the order the markers appear in the rendered prompt. */
+ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits& lim,
+                                std::vector<std::pair<MediaKind, std::vector<uint8_t>>>* media,
+-                               ApiError* err, bool text_only = false) {
++                               ApiError* err, bool cache_preview = false) {
+     if (!messages.is_array()) { *err = err_bad("messages", "expected an array"); return RAD_E_INVAL; }
+     if (messages.empty()) { *err = err_bad("messages", "must not be empty"); return RAD_E_INVAL; }
+ 
+@@ -1699,9 +1699,19 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
+             if (type == "thinking" || type == "reasoning" || type == "reasoning_text" ||
+                 type == "redacted_thinking")
+                 continue;
+-            if (text_only) {
+-                *err = err_not_implemented("cache preview supports text-only chat requests");
+-                return RAD_E_UNSUPPORTED;
++            if (cache_preview) {
++                const bool image = type == "image_url" || type == "input_image";
++                const bool other_media = type == "video_url" || type == "input_video" ||
++                                         type == "audio_url" || type == "input_audio";
++                if (other_media) {
++                    *err = err_not_implemented("cache preview supports text and image input");
++                    return RAD_E_UNSUPPORTED;
++                }
++                if (image && (!lim.allow_image || !d.mm || !d.mm->accepts(MediaKind::Image))) {
++                    *err = err_not_implemented("cache preview cannot prepare this image");
++                    err->code = "cache_preview_media_unavailable";
++                    return RAD_E_UNSUPPORTED;
++                }
+             }
+             /* Media parts (read_media_part) become a media_marker part, not text: the chat layer
+              * joins text parts with a newline but a marker with nothing, matching the model's own
+@@ -2391,7 +2401,7 @@ static int parse_chat_object(json b, const OaiDeps& d, const OaiLimits& lim,
+     if (!rfmt.empty()) opt.reasoning_format = rfmt;
+ 
+     std::vector<std::pair<MediaKind, std::vector<uint8_t>>> media;
+-    RAD_TRY(lower_content_parts(messages, d, lim, &media, err, /*text_only=*/cache_preview));
++    RAD_TRY(lower_content_parts(messages, d, lim, &media, err, cache_preview));
+ 
+     ChatRender render;
+     std::string why;
+@@ -2469,6 +2479,8 @@ static int parse_chat_object(json b, const OaiDeps& d, const OaiLimits& lim,
+         mo.image_mode = out->image_mode;
+         mo.image_base_size = out->image_base_size;
+         mo.image_size = out->image_size;
++        // This is the host processor. It determines exact token positions and
++        // image content keys. Only scheduler admission runs the vision encoder.
+         RAD_TRY(tokenize_with_media(rendered, d, media, mo, &p, err, &render.input_spans));
+     }
+     /* A tokenizer that states add_bos gets exactly one BOS in front. The render drops a BOS the
+diff --git a/core/server/server.cpp b/core/server/server.cpp
+index 278c87a..5e6df97 100644
+--- a/core/server/server.cpp
++++ b/core/server/server.cpp
+@@ -2017,10 +2017,11 @@ HttpResponse Server::handle_cache_preview(const HttpRequest& req) {
+         return refuse(err_not_implemented("cache preview supports the base model without adapters "
+                                           "or control vectors"));
+ 
+-    const auto& tokens = r.prompts.front().tokens;
++    const auto& prompt = r.prompts.front();
++    const auto& tokens = prompt.tokens;
+     PrefixPreview result;
+     const auto label = scheduled_chat(req, r) ? r.session_label : std::string{};
+-    const int status = deps_.sched->preview_prefix(tokens, &result, label);
++    const int status = deps_.sched->preview_prefix(tokens, &result, label, prompt.media.get());
+     if (status == RAD_E_STATE) {
+         err.status = 503;
+         err.type = "service_unavailable";
+diff --git a/tests/mem_test.cpp b/tests/mem_test.cpp
+index 1518f98..7ccecc3 100644
+--- a/tests/mem_test.cpp
++++ b/tests/mem_test.cpp
+@@ -8051,15 +8051,23 @@ TEST(response_derived_grid_checkpoints_are_reachable_only_with_the_saved_chat_an
+     Request follow = turn(102, writer.prompt, {}, writer.media);
+     follow.session_label = writer.session_label;
+     follow.chat_scheduling = true;
++    PrefixPreview preview;
++    auto scoped_preview = [&]() {
++        CHECK_OK(binding.preview(follow.prompt, &preview, 64, follow.session_label, {}, follow.media.get()));
++        return preview.memory_matched_tokens;
++    };
++    CHECK_EQ(scoped_preview(), 256);
+     CHECK(binding.prefer_response_scope(follow));
+     CHECK_EQ(binding.lookup(follow, nullptr, nullptr).checkpoint_slot, -1);
+     follow.response_end_lineage = true;
+     CHECK_EQ(binding.lookup(follow, nullptr, nullptr).n_linear_tokens, 256);
+     follow.session_label.back() = 'b';
++    CHECK_EQ(scoped_preview(), 0);
+     CHECK(!binding.prefer_response_scope(follow));
+     CHECK_EQ(binding.lookup(follow, nullptr, nullptr).checkpoint_slot, -1);
+     follow.session_label = writer.session_label;
+     follow.media = one_picture(32, 16, 85);
++    CHECK_EQ(scoped_preview(), 0);
+     CHECK(!binding.prefer_response_scope(follow));
+     CHECK_EQ(binding.lookup(follow, nullptr, nullptr).checkpoint_slot, -1);
+ }
+@@ -8278,6 +8286,54 @@ TEST(the_bindings_snapshot_key_carries_the_requests_pictures) {
+     CHECK_EQ(text.checkpoint_slot, -1);
+ }
+ 
++TEST(image_preview_matches_admission_checkpoints_before_and_after_the_picture) {
++    Fixture f;
++    REQUIRE_EQ(f.build(), RAD_OK);
++    f.pc.set_policy(std::make_unique<KeepAll>());
++    PCBinding<PrefixCache> binding(&f.pc);
++    auto picture = [](uint64_t key) {
++        auto media = one_picture(96, 48, key);
++        auto& item = *media->items.front().item;
++        item.grid_t = 1;
++        item.grid_h = 12;
++        item.grid_w = 16;
++        media->rope.runs.front().w = 8;
++        return media;
++    };
++    auto tokens = tok_run(100, 321);
++    std::fill(tokens.begin() + 96, tokens.begin() + 144, 42);
++    const Request prefix = turn(1, {tokens.begin(), tokens.begin() + 65}, {});
++    const Request writer = turn(2, tokens, {}, picture(0xc0ffee));
++    REQUIRE(serve_turn(f, binding, prefix, 64) >= 0);
++    REQUIRE(serve_turn(f, binding, writer, 320) >= 0);
++
++    const Request same = turn(3, tokens, {}, picture(0xc0ffee));
++    const Request changed = turn(4, tokens, {}, picture(0xbeef));
++    const auto revision = binding.preview_revision();
++    const auto lru = f.pc.lru_order();
++    const auto lookups = f.pc.stats().lookups;
++    auto check_preview = [&](const Request& probe, int64_t expected) {
++        PrefixPreview p;
++        CHECK_OK(binding.preview(probe.prompt, &p, 64, {}, {}, probe.media.get()));
++        CHECK_EQ(p.matched_tokens, expected);
++        CHECK_EQ(p.memory_matched_tokens, expected);
++        CHECK_EQ(p.vram_tokens, expected);
++        CHECK_EQ(p.ram_tokens, 0);
++        CHECK_EQ(p.disk_saved_tokens, 0);
++        CHECK_EQ(p.revision, revision);
++    };
++    check_preview(same, 320);
++    check_preview(changed, 64);
++    check_preview(same, 320);
++    CHECK_EQ(binding.preview_revision(), revision);
++    CHECK(f.pc.lru_order() == lru);
++    CHECK_EQ(f.pc.stats().lookups, lookups);
++    CHECK_EQ(binding.lookup(same, nullptr, nullptr).n_linear_tokens, 320);
++    const CacheHit hit = binding.lookup(changed, nullptr, nullptr);
++    CHECK_EQ(hit.n_attn_tokens, 96);
++    CHECK_EQ(hit.n_linear_tokens, 64);
++}
++
+ /* Runtime LoRA: KV written under an adapter is keyed by its load's uid from the first block on, so
+  * a base request and a request through another load (the same adapter reloaded included) share
+  * nothing with it, and the base's own keys are those of an engine without adapters. */
+@@ -10284,19 +10340,32 @@ TEST(qwen4_response_endpoint_checks_arithmetic_only_through_the_saved_position)
+         f.kv.mark_draft_window(slot, true);
+         return true;
+     };
+-    auto prior = turn(41, tok_run(300, 160), {17,18,19,20});
++    auto prior = turn(41, tok_run(300, 160), {17,18,19,20}, one_picture(32, 16, 84));
+     prior.session_label = "coherence-" + std::string(64, 'f');
+     prior.sealed_runs = {{64, 128}};
+     f.add_ensure(prior.id, 163);
+     REQUIRE(cache.save_response_end(prior, 163, 2, false, 0));
+     f.kv.free_sequence(prior.id);
+-    auto follow = turn(42, cat(cat(prior.prompt, prior.output), tok_run(600, 96)), {});
++    auto follow = turn(42, cat(cat(prior.prompt, prior.output), tok_run(600, 96)), {}, one_picture(32, 16, 84));
+     follow.session_label = prior.session_label;
+     REQUIRE_EQ(f.kv.add_sequence(follow.id), RAD_OK);
+     CHECK_EQ(cache.take_response_end(follow).checkpoint_slot, -1);
+     follow.sealed_runs = {{64, 192}};
+     CHECK_EQ(cache.take_response_end(follow).checkpoint_slot, -1);
+     follow.sealed_runs = {{64, 128}, {192, 256}};
++    const auto revision = cache.preview_revision();
++    bool host = true;
++    auto endpoint = [&]() {
++        return cache.preview_response_end(follow.session_label, follow.prompt, &host, follow.sealed_runs,
++                                          follow.media.get());
++    };
++    CHECK_EQ(endpoint(), 163);
++    CHECK(!host);
++    follow.media = one_picture(32, 16, 85);
++    CHECK_EQ(endpoint(), 0);
++    follow.media = one_picture(32, 16, 84);
++    CHECK_EQ(endpoint(), 163);
++    CHECK_EQ(cache.preview_revision(), revision);
+     auto accepted = cache.take_response_end(follow);
+     REQUIRE(accepted.checkpoint_slot >= 0);
+     CHECK_EQ(accepted.n_linear_tokens, 163);
+diff --git a/tests/server_test.cpp b/tests/server_test.cpp
+index b3c8c89..b6a41a6 100644
+--- a/tests/server_test.cpp
++++ b/tests/server_test.cpp
+@@ -4423,7 +4423,8 @@ TEST(cache_preview_uses_the_chat_tokens_without_submitting_a_request) {
+         int status = RAD_OK;
+         mutable std::string inspected_label;
+         int preview_prefix(const std::vector<int32_t>& tokens, PrefixPreview* out,
+-                           const std::string& label) const override {
++                           const std::string& label, const mm::PromptMedia* media) const override {
++            CHECK(media == nullptr);
+             inspected_label = label;
+             inspected = tokens;
+             *out = { 32, 16, prefix_preview_revision(), 4, 12, 32 };
+@@ -4472,11 +4473,105 @@ TEST(cache_preview_uses_the_chat_tokens_without_submitting_a_request) {
+     CHECK(scheduler.prompts.front() == scheduler.inspected);
+     scheduler.status = RAD_E_STATE;
+     CHECK_EQ(f.post(path, body).status, 503);
+-    CHECK_EQ(f.post(path, R"({"messages":[{"role":"user","content":[
+-        {"type":"image_url","image_url":{"url":"data:image/png;base64,invalid"}}]}]})").status, 501);
+     CHECK_EQ(scheduler.submitted.size(), 1u);
+ }
+ 
++TEST(cache_preview_matches_ordinary_image_admission_without_generated_continuation) {
++    struct Images : FakeMultimodal {
++        int prepare(MediaKind kind, const std::vector<uint8_t>& bytes, const MediaOpts& opts,
++                    std::shared_ptr<mm::Item>* out, std::string* why) override {
++            const int status = FakeMultimodal::prepare(kind, bytes, opts, out, why);
++            if (status == RAD_OK) {
++                (*out)->key_hi = bytes.at(0) + 1;
++                (*out)->key_lo = bytes.at(1) + 1;
++            }
++            return status;
++        }
++    } images;
++    images.expand = {501, 502};
++    struct Scheduler : FakeScheduler {
++        mutable mm::PromptMedia inspected;
++        mutable std::vector<int32_t> tokens;
++        int preview_prefix(const std::vector<int32_t>& prompt, PrefixPreview* result,
++                           const std::string&, const mm::PromptMedia* media) const override {
++            tokens = prompt;
++            inspected = media ? *media : mm::PromptMedia{};
++            *result = {};
++            return RAD_OK;
++        }
++    } sched;
++    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
++        o.prefix_cache = o.allow_image = true;
++        d.mm = &images;
++        d.sched = &sched;
++    }});
++    auto body = json::parse(R"({"messages":[{"role":"user","content":[
++        {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
++        {"type":"text","text":"between"},
++        {"type":"input_image","image_url":"data:image/png;base64,AQAA"}]}]})");
++    for (int image = 0; image < 2; ++image) {
++        if (image) body["messages"][0]["content"][2]["image_url"] = "data:image/png;base64,AQEA";
++        const size_t submissions = sched.seen.size();
++        const auto result = post_json(f, "/v1/chat/completions/cache-preview", body.dump());
++        CHECK_EQ(result.at("input_tokens").get<size_t>(), sched.tokens.size());
++        CHECK_EQ(sched.seen.size(), submissions);
++        REQUIRE_EQ(sched.inspected.items.size(), 2u);
++        CHECK_EQ(sched.inspected.items[0].tok, 6);
++        CHECK_EQ(sched.inspected.items[1].tok, 6 + 2 + 7);
++        CHECK_EQ(sched.inspected.items[1].item->key_lo, uint64_t(image + 1));
++
++        REQUIRE_EQ(chat_post(f, body.dump()).status, 200);
++        sched.join_all();
++        REQUIRE_EQ(sched.seen.size(), submissions + 1);
++        CHECK(sched.tokens == sched.prompts.back());
++        const auto& admitted = sched.seen.back().media;
++        REQUIRE(admitted && admitted->items.size() == 2);
++        for (size_t i = 0; i < admitted->items.size(); ++i) {
++            CHECK_EQ(sched.inspected.items[i].tok, admitted->items[i].tok);
++            CHECK_EQ(sched.inspected.items[i].item->key_hi, admitted->items[i].item->key_hi);
++            CHECK_EQ(sched.inspected.items[i].item->key_lo, admitted->items[i].item->key_lo);
++        }
++    }
++}
++
++TEST(cache_preview_reports_unsupported_media_without_submitting_or_decoding_it) {
++    const char* path = "/v1/chat/completions/cache-preview";
++    const auto body_for = [](const json& part) {
++        return json{{"messages", json::array({{{"role", "user"}, {"content", json::array({part})}}})}}.dump();
++    };
++    const json image = {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AAAA"}}}};
++    const auto check = [&](Fixture& f, const json& part, bool image_error) {
++        const auto response = f.post(path, body_for(part));
++        REQUIRE_EQ(response.status, 501);
++        const auto error = json::parse(response.body).at("error");
++        if (image_error) {
++            CHECK_EQ(error.at("code").get<std::string>(), std::string("cache_preview_media_unavailable"));
++        } else {
++            CHECK(error.at("message").get<std::string>().find("cache preview supports text and image input") != std::string::npos);
++            CHECK(!error.contains("code") || error["code"] != "cache_preview_media_unavailable");
++        }
++        CHECK(f.sched.submitted.empty());
++    };
++    Fixture no_decoder(Fixture::Tweak{[](ServerOptions& o, Deps&) {
++        o.allow_image = true;
++        o.prefix_cache = true;
++    }});
++    check(no_decoder, image, true);
++
++    FakeMultimodal decoder;
++    Fixture with_decoder(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
++        o.prefix_cache = o.allow_image = o.allow_audio = o.allow_video = true;
++        d.mm = &decoder;
++    }});
++    check(with_decoder, {{"type", "input_audio"}, {"input_audio", {{"data", "AAAA"}, {"format", "wav"}}}}, false);
++    check(with_decoder, {{"type", "audio_url"}, {"audio_url", {{"url", "data:audio/wav;base64,AAAA"}}}}, false);
++    check(with_decoder, {{"type", "video_url"}, {"video_url", {{"url", "data:video/mp4;base64,AAAA"}}}}, false);
++    check(with_decoder, {{"type", "input_video"}, {"video_url", "data:video/mp4;base64,AAAA"}}, false);
++    decoder.accept_image = false;
++    check(with_decoder, image, true);
++    CHECK(decoder.got.empty());
++}
++
+ /* A prompt the context cannot hold names itself in both phrasings that agents compacting on
+  * overflow look for, with llama-server's two numbers beside OpenAI's code. */
+ TEST(an_overflow_reads_as_one_to_the_clients_that_compact) {

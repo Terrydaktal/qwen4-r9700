@@ -1,0 +1,97 @@
+{
+  "release": "screenshot-prefix-07c52e5934751c3d",
+  "retained_release": "message-timing-8d943dfadcd31dcf",
+  "remote_rollback_unit": "/home/lewis/.local/share/qwen-r9700/qwen4-radiance/.screenshot-promotion.GS4hBAPt/qwen4-radiance.service.incumbent",
+  "manifest": {
+    "radiance": "07c52e5934751c3daf75febcf5dcc96d613f2db70c6ed9a504789ed73b44f00a",
+    "libr4d.so": "7f5ab9b8d246f010f77f9eeda5918a38aee0126c673237da5f9e52d880213d3c",
+    "qwen4exp_fp8.so": "d18b96dea80b239ec37f3440b4d184ff7fc81b6cd01bec7e6175395604bbfacd",
+    "radiance.yaml": "d09e34417aa8e1603be7be6b5d4afdc593aac9533dcfb8305fa5399a88aa76f3"
+  },
+  "verified_live_unit_sha256": "e5056c2f346ae035539aaf552db5ac3616de5b71f2b73e110c4ffcac755277c3",
+  "live_service": {
+    "InvocationID": "bc518c768bbb437490acff7ef5f78a7e",
+    "WorkingDirectory": "/home/lewis/.local/share/qwen-r9700/qwen4-radiance/releases/screenshot-prefix-07c52e5934751c3d"
+  },
+  "live_smoke_finish_reason": "stop",
+  "private_worker_qualification": {
+    "screenshot_warm": {
+      "input": 24472,
+      "output": 19,
+      "cached": 22528,
+      "finish": "stop",
+      "output_ids_sha256": "49b80717d120edf4a971f8f722e0be0fe2910da8bed2370535292da05a99f68f",
+      "generated_history": "no_completed_history",
+      "generated_history_tokens": 0,
+      "disk_wait_ms": 0.0
+    },
+    "screenshot_cold": {
+      "input": 24472,
+      "output": 19,
+      "cached": 0,
+      "finish": "stop",
+      "output_ids_sha256": "49b80717d120edf4a971f8f722e0be0fe2910da8bed2370535292da05a99f68f",
+      "generated_history": "no_completed_history",
+      "generated_history_tokens": 0,
+      "disk_wait_ms": 0.0
+    },
+    "mixed_batch_token_counts": {
+      "total_tokens": 1944,
+      "prefix_tokens": 1753,
+      "shared_tokens": 176,
+      "tools": [
+        {
+          "tool_call_id": "call_fixture_label",
+          "tokens": 8
+        },
+        {
+          "tool_call_id": "call_fixture_image",
+          "tokens": 7
+        }
+      ],
+      "prefill_ms": 205.394049
+    },
+    "text_rate_comparison": {
+      "prefill_tps": {
+        "stock": {
+          "samples": [
+            10490.141112604804,
+            10621.201631176453,
+            10614.481686948899
+          ],
+          "median": 10614.481686948899
+        },
+        "candidate": {
+          "samples": [
+            10469.418032452006,
+            10581.564598718422,
+            10599.467574200533
+          ],
+          "median": 10581.564598718422
+        },
+        "median_change_pct": -0.3101148902159845,
+        "candidate_all_below_stock": false
+      },
+      "decode_tps": {
+        "stock": {
+          "samples": [
+            657.0517638456428,
+            667.6947792624404,
+            672.5334747790325
+          ],
+          "median": 667.6947792624404
+        },
+        "candidate": {
+          "samples": [
+            665.5794798518465,
+            669.6344867117732,
+            673.0772215173001
+          ],
+          "median": 669.6344867117732
+        },
+        "median_change_pct": 0.29050810483728373,
+        "candidate_all_below_stock": false
+      }
+    }
+  }
+}
