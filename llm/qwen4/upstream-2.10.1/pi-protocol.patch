@@ -1,0 +1,3143 @@
+diff --git a/core/mm/image_encode_cache.h b/core/mm/image_encode_cache.h
+new file mode 100644
+index 0000000..ffa7c6e
+--- /dev/null
++++ b/core/mm/image_encode_cache.h
+@@ -0,0 +1,107 @@
++#pragma once
++
++#include "mm/processor.h"
++#include "sched/batch.h"
++
++#include <algorithm>
++#include <list>
++#include <new>
++
++namespace rad::mm {
++
++/* A Qwen4 tower pass depends on its model, patch geometry, pixels and batch layout.
++ * Keep the whole ordered pass so a hit leaves other images' launch shapes unchanged.
++ * The digest is a fast reject; equality also checks each preprocessed pixel word. */
++class ImageEncodeCache {
++public:
++    explicit ImageEncodeCache(size_t limit_bytes = 64 * 1024 * 1024) : limit_bytes_(limit_bytes) {}
++
++    bool restore(const std::vector<BatchBuilder::EncoderPart>& parts) {
++        if (!cacheable(parts)) return false;
++        for (auto entry = entries_.begin(); entry != entries_.end(); ++entry) {
++            if (entry->images.size() != parts.size()) continue;
++            size_t i = 0;
++            while (i < parts.size() && entry->images[i].matches(*parts[i].item)) ++i;
++            if (i != parts.size()) continue;
++            for (size_t j = 0; j < parts.size(); ++j) {
++                auto& item = *const_cast<Item*>(parts[j].item);
++                const auto& saved = entry->images[j];
++                std::copy(saved.embd.begin(), saved.embd.end(), item.embd.begin());
++                for (size_t tap = 0; tap < saved.aux_embd.size(); ++tap) {
++                    const auto& plane = saved.aux_embd[tap];
++                    std::copy(plane.begin(), plane.end(), item.aux_embd[tap].begin());
++                }
++            }
++            entries_.splice(entries_.begin(), entries_, entry);
++            return true;
++        }
++        return false;
++    }
++
++    void remember(const std::vector<BatchBuilder::EncoderPart>& parts) {
++        if (!cacheable(parts)) return;
++        size_t bytes = 0;
++        for (const auto& part : parts) {
++            const Item& item = *part.item;
++            auto count = [&](size_t elements) {
++                if (elements > (limit_bytes_ - bytes) / sizeof(uint16_t)) return false;
++                bytes += elements * sizeof(uint16_t);
++                return true;
++            };
++            if (!count(item.pixels.size()) || !count(item.embd.size())) return;
++            for (const auto& plane : item.aux_embd)
++                if (!count(plane.size())) return;
++        }
++        while (!entries_.empty() && (bytes > limit_bytes_ - bytes_ || entries_.size() == 8)) {
++            bytes_ -= entries_.back().bytes;
++            entries_.pop_back();
++        }
++        try {
++            Entry saved{bytes, {}};
++            saved.images.reserve(parts.size());
++            for (const auto& part : parts) {
++                const Item& it = *part.item;
++                saved.images.push_back({it.key_hi, it.key_lo, it.grid_h, it.grid_w, it.rows_h,
++                                        it.patch_dim, it.patch_raster, it.pixels, it.embd, it.aux_embd});
++            }
++            entries_.push_front(std::move(saved));
++            bytes_ += bytes;
++        } catch (const std::bad_alloc&) {
++            /* The live request already has its rows. A cache allocation is optional. */
++        }
++    }
++
++private:
++    static bool cacheable(const std::vector<BatchBuilder::EncoderPart>& parts) {
++        return !parts.empty() && std::all_of(parts.begin(), parts.end(), [](const auto& part) {
++            const Item& it = *part.item;
++            return it.kind == Kind::Image && it.grid_t == 1 && it.n_seg == 1 && part.seg0 == 0 &&
++                   part.n_seg == 1 && it.segments.empty() && it.types.empty() && it.seg_prefix == 0 &&
++                   !it.pixels.empty() && !it.embd.empty();
++        });
++    }
++
++    struct Image {
++        uint64_t key_hi, key_lo;
++        int32_t grid_h, grid_w, rows_h;
++        int64_t patch_dim;
++        bool patch_raster;
++        std::vector<uint16_t> pixels, embd;
++        std::vector<std::vector<uint16_t>> aux_embd;
++
++        bool matches(const Item& it) const {
++            return key_hi == it.key_hi && key_lo == it.key_lo && grid_h == it.grid_h &&
++                   grid_w == it.grid_w && rows_h == it.rows_h && patch_dim == it.patch_dim &&
++                   patch_raster == it.patch_raster && embd.size() == it.embd.size() &&
++                   std::equal(aux_embd.begin(), aux_embd.end(), it.aux_embd.begin(), it.aux_embd.end(),
++                              [](const auto& a, const auto& b) { return a.size() == b.size(); }) &&
++                   pixels == it.pixels;
++        }
++    };
++
++    struct Entry { size_t bytes; std::vector<Image> images; };
++    std::list<Entry> entries_;
++    size_t limit_bytes_, bytes_ = 0;
++};
++
++}  // namespace rad::mm
+diff --git a/core/mm/processor.h b/core/mm/processor.h
+index a4bee3d..458649b 100644
+--- a/core/mm/processor.h
++++ b/core/mm/processor.h
+@@ -386,6 +386,9 @@ struct Item {
+     bool encoded = false;
+     /* Handed to the engine's encoder queue and not yet encoded. Scheduler thread only. */
+     bool queued = false;
++    /* Written before admission. One duration object is shared by the images in a GPU pass. */
++    std::vector<std::shared_ptr<const int64_t>> image_gpu_passes;
++    bool image_gpu_cache_hit = false;
+     /* Set when the owning request closes/cancels so in-flight or queued encoder passes drop it
+      * instead of burning GPU passes and head-of-line blocking live requests. */
+     std::atomic<bool> cancelled{false};
+diff --git a/core/server/bridges.h b/core/server/bridges.h
+index 673cf62..ed9e32c 100644
+--- a/core/server/bridges.h
++++ b/core/server/bridges.h
+@@ -144,6 +144,7 @@ public:
+         const size_t n = rs.size();
+         std::vector<std::unique_ptr<Request>> ps(n);
+         std::vector<void*> sinks(n);
++        std::vector<std::shared_ptr<DiskPrefixProbe>> disk_probes(n);
+         std::vector<int> rc(n, RAD_OK);
+         ids->assign(n, 0);
+         for (size_t i = 0; i < n; ++i) {
+@@ -151,11 +152,13 @@ public:
+             ps[i]->id = next_.fetch_add(1, std::memory_order_relaxed);
+             (*ids)[i] = ps[i]->id;
+             sinks[i] = ps[i]->sink;
++            if (tiers_ && !ps[i]->session_label.empty()) disk_probes[i] = s_->disk_prefix_probe(*ps[i]);
+         }
+         {
+             std::lock_guard<std::mutex> lk(labels_mu_);
+             for (size_t i = 0; i < n; ++i)
+-                if (!ps[i]->session_label.empty()) labels_[(*ids)[i]] = ps[i]->session_label;
++                if (!ps[i]->session_label.empty() || !ps[i]->request_nonce.empty())
++                    labels_[(*ids)[i]] = {ps[i]->session_label, ps[i]->request_nonce, std::move(disk_probes[i])};
+         }
+         s_->add_all(ps.data(), n, rc.data());
+         for (size_t i = 0; i < n; ++i) {
+@@ -174,6 +177,7 @@ public:
+     }
+ 
+     void cancel(uint64_t id) override { s_->cancel(id); }
++    void chat_tool_outcome(uint64_t id, bool is_tool) override { s_->chat_tool_outcome(id, is_tool); }
+     void reap(uint64_t id) override {
+         s_->reap(id);
+         std::lock_guard<std::mutex> lk(labels_mu_);
+@@ -181,6 +185,11 @@ public:
+     }
+ 
+     int64_t reset_prefix_cache() override { return s_->reset_prefix_cache(); }
++    int preview_prefix(const std::vector<int32_t>& tokens, PrefixPreview* out,
++                       const std::string& label, const mm::PromptMedia* media) const override {
++        return s_->preview_prefix(tokens, out, label, media);
++    }
++    uint64_t prefix_preview_revision() const override { return s_->prefix_preview_revision(); }
+     int64_t max_in_flight() const override { return s_->max_in_flight(); }
+     int     set_max_in_flight(int64_t n) override { return s_->set_max_in_flight(n); }
+ 
+@@ -256,13 +265,13 @@ public:
+             o.snapshots   = s.snapshots;
+             o.snap_bytes  = s.snap_bytes;
+             o.resume_tokens = s.resume_tokens;
++            o.disk_tokens = s.disk_tokens;
+             out->push_back(std::move(o));
+         }
+         return (int)out->size();
+     }
+ 
+-    /* The state name is derived: ReqState has no `Prefill`, since to the scheduler prefill is a
+-     * running request whose prompt is not yet all in the KV. The table reports it separately. */
++    /* Report the scheduler's prefill subphase, including replay of already generated tokens. */
+     int requests(std::vector<RequestStat>* out) const override {
+         std::vector<Scheduler::ReqStat> raw(256);
+         const int n = s_->observed_requests(raw.data(), (int)raw.size());
+@@ -277,7 +286,7 @@ public:
+                 case ReqState::Waiting:   o.state = "waiting";   break;
+                 case ReqState::Preempted: o.state = "preempted"; break;
+                 case ReqState::Running:
+-                    o.state = r.computed_tokens < r.prompt_tokens ? "prefill" : "decode";
++                    o.state = r.prefilling ? "prefill" : "decode";
+                     break;
+                 default:                  o.state = "done";      break;
+             }
+@@ -285,26 +294,44 @@ public:
+             o.computed_tokens = r.computed_tokens;
+             o.cached_tokens   = r.cached_tokens;
+             o.output_tokens   = r.output_tokens;
++            o.cache_load_progress = r.cache_load_progress;
+             o.max_tokens      = r.max_tokens;
+             o.ctx_tokens      = r.ctx_tokens;
+             o.kv_blocks       = r.kv_blocks;
+             o.kv_tokens       = r.kv_tokens;
++            o.vram_tokens     = r.vram_tokens;
++            o.ram_tokens      = r.ram_tokens;
+             o.n_draft         = r.n_draft;
++            o.last_round_ns   = r.last_round_ns;
++            o.round_interval_ns = r.round_interval_ns;
++            o.acceptance_rate_3s = r.acceptance_rate_3s;
++            o.draft_tokens    = r.draft_tokens;
++            o.accepted_tokens = r.accepted_tokens;
+             o.slot            = r.slot;
+             o.lora = r.lora_slot >= 0 && r.lora_slot < (int)lnames.size() ? lnames[(size_t)r.lora_slot]
+                                                                            : std::string();
+             o.age_s           = r.age_s;
++            o.phase_elapsed_ms = r.phase_elapsed_ms;
++            o.waiting_for_slot = r.waiting_for_slot;
++            o.scheduler_phase = r.scheduler_phase;
++            o.blocking_session_id = r.blocking_session_id;
+             o.ttft_s          = r.ttft_s;
+             o.prefill_s       = r.prefill_s;
+             o.decode_tps      = r.decode_tps;
+             out->push_back(std::move(o));
+         }
+-        {
+-            std::lock_guard<std::mutex> lk(labels_mu_);
+-            for (RequestStat& o : *out) {
++        for (RequestStat& o : *out) {
++            std::shared_ptr<DiskPrefixProbe> probe;
++            {
++                std::lock_guard<std::mutex> lk(labels_mu_);
+                 auto it = labels_.find(o.id);
+-                if (it != labels_.end()) o.session_id = it->second;
++                if (it != labels_.end()) {
++                    o.session_id = it->second.label;
++                    o.request_nonce = it->second.request_nonce;
++                    probe = it->second.disk_probe;
++                }
+             }
++            if (probe && o.state != "done") o.disk_saved_tokens = tiers_->disk_saved_tokens(*probe);
+         }
+         return n;
+     }
+@@ -324,7 +351,11 @@ private:
+     std::atomic<uint64_t> next_{1};
+     std::function<std::vector<std::string>()> lora_names_;
+     mutable std::mutex                        labels_mu_;
+-    std::unordered_map<uint64_t, std::string> labels_;
++    struct RequestLabel {
++        std::string label, request_nonce;
++        std::shared_ptr<DiskPrefixProbe> disk_probe;
++    };
++    std::unordered_map<uint64_t, RequestLabel> labels_;
+ };
+ 
+ /* ================================================================== text */
+@@ -335,6 +366,7 @@ public:
+                       const std::vector<std::string>& preserved)
+         : d_(std::move(v), std::move(stops), /*render_special=*/false, preserved) {}
+     std::string push(int32_t t) override { return d_.push(t); }
++    std::optional<std::string_view> sampled_text() const override { return d_.text(); }
+     std::string flush() override { return d_.flush(); }
+     bool stopped() const override { return d_.stopped(); }
+     std::string stop_hit() const override { return d_.stop_hit(); }
+@@ -442,7 +474,7 @@ private:
+  */
+ class ReplyReaderBridge final : public IReplyReader {
+ public:
+-    ReplyReaderBridge(std::unique_ptr<ReplyStream> s, const std::string* format_name)
++    ReplyReaderBridge(std::unique_ptr<::rad::ReplyStream> s, const std::string* format_name)
+         : s_(std::move(s)), name_(format_name),
+           keep_(log_level() >= Log::Trace) {}
+ 
+@@ -481,7 +513,17 @@ public:
+         return s_->content_with_open_call(reply);
+     }
+ 
++    size_t reasoning_close_at() const override { return s_->message().reasoning_close_at; }
++    std::optional<std::pair<size_t, size_t>> wrapped_call_span(size_t index) const override {
++        const auto& calls = s_->message().calls;
++        if (index >= calls.size() || !calls[index].closed || calls[index].wrapped_end == std::string::npos)
++            return std::nullopt;
++        return std::make_pair(calls[index].at, calls[index].wrapped_end);
++    }
++
+ private:
++    void enable_argument_preview() override { s_->enable_argument_preview(); }
++
+     void move_out(std::vector<ReplyDelta>* out) {
+         if (!out) return;
+         for (ReplyEvent& e : ev_) {
+@@ -492,15 +534,18 @@ private:
+             case ReplyEvent::CallBegin: d.kind = ReplyDelta::CallBegin; break;
+             case ReplyEvent::CallArgs:  d.kind = ReplyDelta::CallArgs;  break;
+             case ReplyEvent::CallEnd:   d.kind = ReplyDelta::CallEnd;   break;
++            case ReplyEvent::CallArgumentPreview: d.kind = ReplyDelta::CallArgumentPreview; break;
+             }
+             d.call = e.call;
+             d.text = std::move(e.text);
++            d.reset = e.reset;
++            d.field = std::move(e.field);
+             out->push_back(std::move(d));
+         }
+         ev_.clear();
+     }
+ 
+-    std::unique_ptr<ReplyStream> s_;
++    std::unique_ptr<::rad::ReplyStream> s_;
+     const std::string*           name_;
+     std::vector<ReplyEvent>      ev_;
+     bool                         keep_ = false, warned_ = false;
+@@ -513,6 +558,14 @@ public:
+     std::unique_ptr<IReplyReader> open() const override {
+         return std::unique_ptr<IReplyReader>(new ReplyReaderBridge(p_->open(), &p_->format().name));
+     }
++    std::optional<bool> qwen_block_format() const override {
++        const auto m = p_->reasoning();
++        const auto& f = p_->format();
++        if (m.open != "<think>" || m.close != "</think>" || !m.frame.empty() ||
++            f.call_open.compare(0, 11, "<tool_call>") != 0 || f.call_close != "</tool_call>" ||
++            f.name_prefix != "<function=" || !f.section_open.empty()) return std::nullopt;
++        return m.starts_open;
++    }
+ private:
+     std::shared_ptr<const ReplyParser> p_;
+ };
+diff --git a/core/server/dashboard.cpp b/core/server/dashboard.cpp
+index f2eed6b..06e0b3f 100644
+--- a/core/server/dashboard.cpp
++++ b/core/server/dashboard.cpp
+@@ -11,6 +11,7 @@
+  * snapshot (liveview.h, spec §16) in a browser, viewable from another machine.
+  */
+ #include "server.h"
++#include "front.h"
+ #include "oai.h"
+ #include "dashboard_page.h"
+ #include "text/tokenizer.h"
+@@ -357,6 +358,7 @@ HttpResponse Server::handle_sessions(const HttpRequest&) {
+         e["snapshots"]   = s.snapshots;
+         e["snap_bytes"]  = s.snap_bytes;
+         e["resume_tokens"] = s.resume_tokens;
++        e["disk_tokens"] = s.disk_tokens;
+         a.push_back(std::move(e));
+         dev += s.on_device; host += s.on_host;
+         snaps += s.snapshots;
+@@ -417,6 +419,8 @@ HttpResponse Server::handle_sessions(const HttpRequest&) {
+      * model, read `linear.hit_rate`. */
+     o["prefix_hit_rate"] = sm.prefix_hit_rate;
+     o["enabled"] = c.host_on;
++    if (opt_.prefix_cache && deps_.sched)
++        o["cache_revision"] = cache_preview_revision(deps_.sched->prefix_preview_revision());
+     return HttpResponse::json_body(200, json_dump(o));
+ }
+ 
+@@ -508,10 +512,13 @@ HttpResponse Server::handle_session_release(const HttpRequest& req) {
+     return HttpResponse::json_body(200, json_dump(o));
+ }
+ 
+-HttpResponse Server::handle_stats(const HttpRequest&) {
++HttpResponse Server::handle_stats(const HttpRequest& req) {
+     json o;
+     o["model"]     = opt_.model_id;
+     o["version"]   = opt_.version;
++    o["continuous_usage_stats"] = true;
++    if (odeps_.chat && odeps_.grammar && odeps_.chat->supports_tools())
++        o["tool_grammar_warmup"] = true;
+     /* The control vector (core/cvec.h), when this deployment has one: `available` is what a UI
+      * tests before offering the control, `default` what a request that names no choice runs. The
+      * dashboard's own control asks /admin/control-vector, which also reports this. */
+@@ -525,6 +532,7 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
+     o["uptime_s"]  = unix_now() - started_at_;
+     /* The process's start, unix seconds: with a request id, a key unique across restarts. */
+     o["started_at"] = started_at_;
++    o["worker_boot"] = cache_preview_instance_;
+     /* Seconds this process took to come up, the cost of a restart; 0 before the server listens. */
+     o["startup_s"] = startup_s_;
+     o["in_flight"] = in_flight_.load(std::memory_order_relaxed);
+@@ -672,16 +680,57 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
+             j["prompt"]    = q.prompt_tokens;
+             j["computed"]  = q.computed_tokens;
+             j["cached"]    = q.cached_tokens;
++            if (q.disk_saved_tokens >= 0) j["disk_saved_tokens"] = q.disk_saved_tokens;
++            if (q.cache_load_progress) {
++                const auto& p = *q.cache_load_progress;
++                if (p.status == CacheLoadStatus::Loading) j["restoring"] = true;
++                json load = {{"completed_blocks", p.completed_blocks}, {"total_blocks", p.total_blocks},
++                             {"completed_bytes", p.completed_bytes}, {"total_bytes", p.total_bytes},
++                             {"elapsed_ms", p.elapsed_ms}, {"workers", p.workers}};
++                if (p.job_id != 0) {
++                    load["job_id"] = p.job_id;
++                    switch (p.status) {
++                        case CacheLoadStatus::Loading:  load["status"] = "loading";  break;
++                        case CacheLoadStatus::Complete: load["status"] = "complete"; break;
++                        case CacheLoadStatus::Partial:  load["status"] = "partial";  break;
++                        case CacheLoadStatus::Failed:   load["status"] = "failed";   break;
++                    }
++                    const auto stage = [](const CacheLoadStage& s) -> json {
++                        return {{"wall_ms", s.wall_ms}, {"worker_ms", s.worker_ms}, {"workers", s.workers}};
++                    };
++                    load["disk_read"] = stage(p.disk_read);
++                    load["verification"] = stage(p.verification);
++                    if (p.restore_submit_ms >= 0) load["restore_submit_ms"] = p.restore_submit_ms;
++                }
++                j["cache_load_progress"] = std::move(load);
++            }
+             j["output"]    = q.output_tokens;
+             j["max"]       = q.max_tokens;
+             j["ctx"]       = q.ctx_tokens;
+             j["kv_tokens"] = q.kv_tokens;
+             j["kv_blocks"] = q.kv_blocks;
++            if (q.vram_tokens >= 0 && q.ram_tokens >= 0) {
++                j["vram_tokens"] = q.vram_tokens;
++                j["ram_tokens"] = q.ram_tokens;
++            }
+             j["draft"]     = q.n_draft;
++            if (q.last_round_ns > 0) j["last_round_ms"] = static_cast<double>(q.last_round_ns) / 1e6;
++            if (q.round_interval_ns > 0) j["round_interval_ms"] = static_cast<double>(q.round_interval_ns) / 1e6;
++            if (q.acceptance_rate_3s >= 0) j["acceptance_rate_3s"] = q.acceptance_rate_3s;
++            j["draft_tokens"] = q.draft_tokens;
++            j["accepted_tokens"] = q.accepted_tokens;
+             j["slot"]      = q.slot;
+             if (!q.lora.empty()) j["lora"] = q.lora;
+             if (!q.session_id.empty()) j["session_id"] = q.session_id;
++            if (!q.request_nonce.empty() && (!deps_.front || deps_.front->caller_is_operator(req)))
++                j["request_nonce"] = q.request_nonce;
+             j["age_s"]     = q.age_s;
++            if (q.phase_elapsed_ms >= 0) j["phase_elapsed_ms"] = q.phase_elapsed_ms;
++            if (q.waiting_for_slot) j["waiting_for_slot"] = true;
++            if (q.scheduler_phase) {
++                j["scheduler_phase"] = q.scheduler_phase;
++                j["blocking_session_id"] = q.blocking_session_id;
++            }
+             if (q.ttft_s >= 0) j["ttft_s"] = q.ttft_s;
+             if (q.prefill_s >= 0) j["prefill_s"] = q.prefill_s;
+             j["tps"]       = q.decode_tps;
+diff --git a/core/server/front.cpp b/core/server/front.cpp
+index 7f2698c..b0ccacd 100644
+--- a/core/server/front.cpp
++++ b/core/server/front.cpp
+@@ -1,5 +1,6 @@
+ /* front.cpp -- the listener in front of every model's server (front.h, docs/MULTIMODEL.md §5). */
+ #include "server/front.h"
++#include "sched/chat_scheduling.h"
+ #include "lora/library.h"
+ #include "server/media_req.h"
+ #include "server/server.h"
+@@ -297,6 +298,12 @@ void Front::install_routes(const Router& model_router) {
+     /* The page itself, from here: it names no model, and asking one for it would wake that one. */
+     router_.get("/", [](const HttpRequest&) { return dashboard_page(); });
+     router_.get("/dashboard", [](const HttpRequest&) { return dashboard_page(); });
++    router_.get("/v1/chat/scheduling",
++                [this](const HttpRequest& q) { return handle_chat_scheduling(q); });
++    router_.post_guarded("/v1/chat/scheduling",
++                         [this](const HttpRequest& q) { return handle_chat_scheduling(q); });
++    router_.post_guarded("/v1/chat/admission",
++                         [this](const HttpRequest& q) { return handle_chat_admission(q); });
+     for (const std::string& path : model_router.socket_routes())
+         router_.socket(path, [this](const HttpRequest& q, WsConn& c) { forward_socket(q, c); });
+ }
+@@ -308,7 +315,7 @@ void Front::route(const std::string& method, const std::string& path, Handler h)
+ void Front::add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
+                 bool required, const std::vector<std::string>& members, bool cvec_names,
+                 int64_t max_model_len, bool balance, const std::string& declared_caps,
+-                const LoraConfig& lora, const std::string& metadata) {
++                const LoraConfig& lora, const std::string& metadata, bool chat_scheduling) {
+     std::lock_guard<std::mutex> lk(mu_);
+     /* A name served before (a virtual id that a reload turned into a model, or the reverse)
+      * keeps its entry, and `members` restates what it is now: routing and registration land in
+@@ -323,6 +330,7 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
+             p->balance = balance;
+             p->spill = 0;
+             p->cvec_names = cvec_names;
++            p->chat_priorities->enabled = chat_scheduling;
+             p->max_model_len = max_model_len;
+             p->declared_caps = declared_caps;
+             p->lora = lora;
+@@ -338,6 +346,8 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
+     e->members = members;
+     e->balance = balance;
+     e->cvec_names = cvec_names;
++    e->chat_priorities = std::make_shared<ChatAnswerPriorities>();
++    e->chat_priorities->enabled = chat_scheduling;
+     e->max_model_len = max_model_len;
+     e->declared_caps = declared_caps;
+     e->lora = lora;
+@@ -363,7 +373,7 @@ void Front::set_room(const std::string& name, bool room) {
+ void Front::update(const std::string& name, const std::vector<std::string>& aliases,
+                    int64_t wait_ms, bool required, bool cvec_names, int64_t max_model_len,
+                    const std::string& declared_caps, bool reconfigured, const LoraConfig& lora,
+-                   const std::string& metadata) {
++                   const std::string& metadata, bool chat_scheduling) {
+     std::lock_guard<std::mutex> lk(mu_);
+     for (auto& p : entries_)
+         if (p->name == name && !p->removed) {
+@@ -371,6 +381,7 @@ void Front::update(const std::string& name, const std::vector<std::string>& alia
+             p->wait_ms = wait_ms;
+             p->required = required;
+             p->cvec_names = cvec_names;
++            p->chat_priorities->enabled = chat_scheduling;
+             p->max_model_len = max_model_len;
+             p->declared_caps = declared_caps;
+             p->lora = lora;
+@@ -379,6 +390,86 @@ void Front::update(const std::string& name, const std::vector<std::string>& alia
+         }
+ }
+ 
++std::shared_ptr<ChatAnswerPriorities> Front::chat_priorities(const std::string& model) {
++    std::lock_guard<std::mutex> lk(mu_);
++    Entry* entry = resolve(model);
++    if (!entry || !entry->members.empty()) return {};
++    return entry->chat_priorities;
++}
++
++HttpResponse Front::handle_chat_scheduling(const HttpRequest& q) {
++    if (!operator_rule_ || !caller_is_operator(q))
++        return refuse(q.path, 403, "permission_error", "chat scheduling requires operator access");
++    const auto model = q.query.find("model");
++    if (model == q.query.end() || model->second.empty())
++        return refuse(q.path, 400, "invalid_request_error", "expected a model query parameter");
++    // Answer control and admission fencing share the same lock as incoming requests.
++    std::lock_guard<std::mutex> lk(mu_);
++    Entry* entry = resolve(model->second);
++    if (!entry || !entry->members.empty() || !entry->chat_priorities->enabled)
++        return refuse(q.path, 404, "not_found_error", "model does not offer answer scheduling");
++    const auto& priorities = entry->chat_priorities;
++    if (!entry->handoff_token.empty())
++        return refuse(q.path, 503, "service_unavailable", "model admission is closed for handoff");
++
++    using Policy = ChatAnswerPriorities;
++    if (q.method == "GET") {
++        return HttpResponse::json_body(200, json{
++            {"schema", "urn:qwen-r9700:chat-scheduling:v1"},
++            {"max_priority", Policy::max_priority},
++            {"request_ownership", true},
++            {"tool_grace_seconds", Policy::tool_grace_us / 1'000'000}
++        }.dump());
++    }
++
++    bool over = false, deep = false;
++    const json row = q.body.size() <= 1024 ? parse_json_bounded(q.body, 0, &over, &deep) : json{};
++    if (over || deep || !row.is_object() || row.size() != 6 ||
++        !row.contains("chat_id") || !row["chat_id"].is_string() ||
++        !row.contains("client") || !row["client"].is_string() ||
++        !row.contains("answer") || !row["answer"].is_string() ||
++        !row.contains("sequence") || !row["sequence"].is_number_integer() ||
++        !row.contains("priority") || !row["priority"].is_number_integer() ||
++        !row.contains("active") || !row["active"].is_boolean() ||
++        row["sequence"].get<double>() < 1 || row["sequence"].get<double>() >= (1ULL << 53) ||
++        row["priority"].get<double>() < 0 || row["priority"].get<double>() > Policy::max_priority)
++        return refuse(q.path, 400, "invalid_request_error", "invalid answer priority update");
++
++    const Policy::Update value{row["chat_id"].get<std::string>(), row["client"].get<std::string>(),
++        row["answer"].get<std::string>(), row["sequence"].get<uint64_t>(), row["priority"].get<int>(),
++        row["active"].get<bool>()};
++    const char* error = priorities->update(value, rad_mono_ns() / 1000);
++    if (error)
++        return refuse(q.path, Policy::owner_conflict == error ? 409 : 400, "invalid_request_error", error);
++    return HttpResponse::json_body(200, json{{"applied", true}, {"priority", value.priority}}.dump());
++}
++
++HttpResponse Front::handle_chat_admission(const HttpRequest& q) {
++    if (!operator_rule_ || !caller_is_operator(q))
++        return refuse(q.path, 403, "permission_error", "admission control requires operator access");
++    const auto model = q.query.find("model");
++    const json body = q.body.size() <= 1024 ? json::parse(q.body, nullptr, false) : json{};
++    if (model == q.query.end() || !body.is_object() || !body.contains("token") ||
++        !body["token"].is_string() || !chat_hex_id(body["token"].get_ref<const std::string&>(), 32) ||
++        !body.contains("admit") || !body["admit"].is_boolean())
++        return refuse(q.path, 400, "invalid_request_error", "expected a model, handoff token and admission state");
++
++    const auto& token = body["token"].get_ref<const std::string&>();
++    const bool admit = body["admit"].get<bool>();
++    std::lock_guard<std::mutex> lk(mu_);
++    Entry* entry = resolve(model->second);
++    if (!entry || entry->name != model->second || !entry->members.empty())
++        return refuse(q.path, 404, "not_found_error", "no managed model of that name");
++    if (!entry->handoff_token.empty() && entry->handoff_token != token)
++        return refuse(q.path, 409, "conflict", "model is fenced by a different handoff");
++    if (!admit && (entry->leases || entry->waiting || entry->state == State::Loading ||
++                   entry->state == State::Closing ||
++                   entry->chat_priorities->has_active_answers(rad_mono_ns() / 1000)))
++        return refuse(q.path, 409, "conflict", "model has an active answer or request");
++    entry->handoff_token = admit ? std::string() : token;
++    return HttpResponse::json_body(200, json{{"model", entry->name}, {"token", token}, {"admit", admit}}.dump());
++}
++
+ bool Front::is_virtual(const std::string& name) const {
+     std::lock_guard<std::mutex> lk(mu_);
+     for (auto& p : entries_)
+@@ -472,6 +563,7 @@ void Front::attach(const std::string& name, const std::vector<std::string>& alia
+         entries_.push_back(std::make_unique<Entry>());
+         e = entries_.back().get();
+         e->name = name;
++        e->chat_priorities = std::make_shared<ChatAnswerPriorities>();
+     }
+     e->aliases = aliases;
+     e->server = s;
+@@ -911,7 +1003,7 @@ Front::Got Front::lease(const std::string& model, const std::string& path, int64
+         return x->code == "insufficient_memory" && x->retry_ns < *until_ns;
+     };
+     for (;;) {
+-        if (t->removed || (virt && virt->removed && virt->abort_waiters)) break;
++        if (t->removed || !t->handoff_token.empty() || (virt && virt->removed && virt->abort_waiters)) break;
+         if (t->state == State::Open) break;
+         if (peer_gone && peer_gone()) break;
+         if (t->state == State::Failed) {
+@@ -982,6 +1074,10 @@ Front::Got Front::lease(const std::string& model, const std::string& path, int64
+                           "model '" + gone + "' is no longer served here");
+         return Got::Refused;
+     }
++    if (!t->handoff_token.empty()) {
++        *refusal = refuse(path, 503, "service_unavailable", "model admission is closed for handoff");
++        return Got::Refused;
++    }
+     if (t->state == State::Failed && waits_out(t) && std::chrono::steady_clock::now() < limit &&
+         !stopping()) {
+         t->wait_grace_ns = rad_mono_ns() + 2000000000ull;
+@@ -1311,8 +1407,12 @@ HttpResponse Front::forward(HttpRequest q) {
+     /* A dashboard read is not a use of the model: it does not bring one back, and it does not
+      * keep one that nobody asks anything of from going idle. */
+     const bool cvec_change = control_vector_change(q);
++    const bool chat_preflight = q.method == "POST" &&
++        (canonical == "/v1/chat/completions/cache-preview" ||
++         canonical == "/v1/chat/completions/warm-tool-grammar" ||
++         canonical == "/v1/chat/completions/prefetch-snapshot");
+     const bool pcache_save = q.method == "POST" && canonical == "/admin/prefix-cache/save";
+-    if (dashboard_read(q) || validation || cvec_change || pcache_save) {
++    if (dashboard_read(q) || validation || cvec_change || chat_preflight || pcache_save) {
+         Entry* r = nullptr;
+         bool via_virtual = false;
+         std::shared_ptr<void> hold;
+@@ -1324,6 +1424,8 @@ HttpResponse Front::forward(HttpRequest q) {
+                 return refuse(q.path, 404, "not_found_error", "unknown model");
+             via_virtual = a && !a->members.empty();
+             r = routed_locked(a);
++            if (chat_preflight && r && (r->state != State::Open || !r->server))
++                return refuse(q.path, 503, "service_unavailable", "model is not open");
+             if (r && r->state != State::Open)
+                 return refuse(q.path, 409, "model_not_open",
+                               "model '" +
+@@ -1362,6 +1464,7 @@ HttpResponse Front::forward(HttpRequest q) {
+             hold_until_close(resp, hold);
+             return resp;
+         }
++        if (chat_preflight) return refuse(q.path, 404, "not_found_error", "unknown model");
+     }
+     Entry* e = nullptr;
+     std::shared_ptr<void> l;
+@@ -1680,6 +1783,8 @@ HttpResponse Front::models(const HttpRequest& q) {
+                     if (!row.routes.empty()) card["routes_to"] = row.routes;
+                 }
+                 for (const auto& [k, v] : extra.items()) card[k] = v;
++                if (!card.contains("max_model_len") && extra.contains("configured_max_model_len"))
++                    card["max_model_len"] = extra["configured_max_model_len"];
+                 put_metadata(&card, row.metadata);
+             }
+             data.push_back(card);
+diff --git a/core/server/front.h b/core/server/front.h
+index a94f938..29465f0 100644
+--- a/core/server/front.h
++++ b/core/server/front.h
+@@ -60,6 +60,7 @@
+ #include <vector>
+ 
+ namespace rad {
++class ChatAnswerPriorities;
+ namespace server {
+ 
+ class Server;
+@@ -112,7 +113,7 @@ public:
+              bool required, const std::vector<std::string>& members = {}, bool cvec_names = false,
+              int64_t max_model_len = 0, bool balance = false,
+              const std::string& declared_caps = {}, const LoraConfig& lora = {},
+-             const std::string& metadata = {});
++             const std::string& metadata = {}, bool chat_scheduling = false);
+     /* True for a virtual name (which no fleet command -- load, park, unload, pin, unpin --
+      * addresses). */
+     bool is_virtual(const std::string& name) const;
+@@ -150,7 +151,8 @@ public:
+     void update(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
+                 bool required, bool cvec_names = false, int64_t max_model_len = 0,
+                 const std::string& declared_caps = {}, bool reconfigured = false,
+-                const LoraConfig& lora = {}, const std::string& metadata = {});
++                const LoraConfig& lora = {}, const std::string& metadata = {}, bool chat_scheduling = false);
++    std::shared_ptr<ChatAnswerPriorities> chat_priorities(const std::string& model);
+     /* Called when a request needs a Cold or Parked model, or a Failed one past its retry time, and
+      * again on every wake-up while the request waits for it. It runs under the Front's lock, so it
+      * must not block or call back into the Front; the fleet queues a load. */
+@@ -317,6 +319,8 @@ private:
+         bool                     removed = false;
+         bool                     abort_waiters = false;
+         bool                     cvec_names = false;
++        std::shared_ptr<ChatAnswerPriorities> chat_priorities;
++        std::string handoff_token;
+         int64_t                  max_model_len = 0; /* --max-model-len, shown while no engine is open */
+         int64_t                  leases = 0;
+         int64_t                  quiet_leases = 0;
+@@ -343,6 +347,8 @@ private:
+ 
+     /* The entry `model` resolves to (a name, an alias, or `base` of base:adapter), under mu_. */
+     Entry* resolve(const std::string& model);
++    HttpResponse handle_chat_scheduling(const HttpRequest& request);
++    HttpResponse handle_chat_admission(const HttpRequest& request);
+     /* The member a virtual entry currently routes to (caller holds mu_), by add's rules for
+      * `ask` (none: a request that asks nothing). Null when the pool names nothing the Front can
+      * serve. `e` itself when ordinary. */
+diff --git a/core/server/generated_continuation.h b/core/server/generated_continuation.h
+new file mode 100644
+index 0000000..57215e0
+--- /dev/null
++++ b/core/server/generated_continuation.h
+@@ -0,0 +1,232 @@
++#pragma once
++
++#include "mm/processor.h"
++#include "qwen4_token_frames.h"
++#include "server/oai.h"
++
++#include <algorithm>
++#include <limits>
++#include <optional>
++#include <span>
++
++namespace rad::server {
++
++/* Keep the processor's identity and geometry without retaining its pixels or encoder rows. */
++struct GeneratedContinuationMedia {
++    int32_t tok = -1;
++    size_t tokens = 0;
++    uint64_t key_hi = 0, key_lo = 0;
++    mm::Kind kind = mm::Kind::Image;
++    int32_t grid_t = 0, grid_h = 0, grid_w = 0;
++    int64_t patches = 0, patch_dim = 0;
++    struct Run {
++        int32_t offset = 0, length = 0, width = 0, first_row = 0, advance = 0;
++        bool flat = false;
++        bool operator==(const Run&) const = default;
++    };
++    std::vector<Run> runs;
++
++    bool same_item(const GeneratedContinuationMedia& other) const {
++        return tokens == other.tokens && key_hi == other.key_hi && key_lo == other.key_lo &&
++               kind == other.kind && grid_t == other.grid_t && grid_h == other.grid_h &&
++               grid_w == other.grid_w && patches == other.patches && patch_dim == other.patch_dim &&
++               runs == other.runs;
++    }
++};
++
++inline std::vector<GeneratedContinuationMedia> generated_continuation_media(const PromptInput& prompt) {
++    if (!prompt.media) return {};
++    std::vector<GeneratedContinuationMedia> result;
++    result.reserve(prompt.media->items.size());
++    size_t previous_end = 0;
++    for (const auto& placed : prompt.media->items) {
++        if (!placed.item || placed.tok < 0) return {};
++        const auto& item = *placed.item;
++        const size_t begin = placed.tok;
++        if (begin < previous_end || begin > prompt.tokens.size() ||
++            item.expand.empty() || item.expand.size() > prompt.tokens.size() - begin ||
++            (!item.key_hi && !item.key_lo) ||
++            !std::equal(item.expand.begin(), item.expand.end(), prompt.tokens.begin() + begin))
++            return {};
++        previous_end = begin + item.expand.size();
++        auto& identity = result.emplace_back();
++        identity.tok = placed.tok;
++        identity.tokens = item.expand.size();
++        identity.key_hi = item.key_hi;
++        identity.key_lo = item.key_lo;
++        identity.kind = item.kind;
++        identity.grid_t = item.grid_t;
++        identity.grid_h = item.grid_h;
++        identity.grid_w = item.grid_w;
++        identity.patches = item.n_patch;
++        identity.patch_dim = item.patch_dim;
++    }
++    for (const auto& run : prompt.media->rope.runs) {
++        if (run.item < 0 || (size_t)run.item >= result.size()) return {};
++        auto& identity = result[(size_t)run.item];
++        const int64_t offset = (int64_t)run.tok - identity.tok;
++        const int64_t advance = (int64_t)run.tok + run.n + run.shift - run.base;
++        if (offset < 0 || (size_t)offset >= identity.tokens || run.n <= 0 ||
++            (size_t)run.n > identity.tokens - (size_t)offset || run.w <= 0 || run.row0 < 0 ||
++            advance <= 0 || advance > std::numeric_limits<int32_t>::max())
++            return {};
++        identity.runs.push_back({(int32_t)offset, run.n, run.w, run.row0, (int32_t)advance, run.flat});
++    }
++    if (std::ranges::any_of(result, [](const auto& item) { return item.runs.empty(); })) return {};
++    return result;
++}
++
++struct GeneratedContinuationSplice {
++    size_t canonical_prefix_end = 0;
++    int64_t delta = 0;
++    std::vector<int32_t> media_positions;
++};
++
++namespace generated_continuation_detail {
++
++/* A differing ordinary token may have to be compared across several tokens on the other side.
++ * The Qwen4 tokenizer's ByteLevel pieces concatenate directly, including partial UTF-8 bytes.
++ * Control tokens produce no reply bytes and can only match by ID at a shared token boundary. */
++struct TextCursor {
++    explicit TextCursor(std::span<const int32_t> input) : tokens(input) {}
++
++    std::span<const int32_t> tokens;
++    size_t next = 0;
++    std::string piece;
++    size_t consumed = 0;
++
++    bool at_boundary() const { return consumed == piece.size(); }
++    bool at_end() const { return at_boundary() && next == tokens.size(); }
++    bool load(const ITokenizer& tokenizer) {
++        if (!at_boundary()) return true;
++        if (next == tokens.size()) return false;
++        piece = tokenizer.reply_bytes(tokens[next++]);
++        consumed = 0;
++        return !piece.empty();
++    }
++    std::string_view remaining() const { return std::string_view(piece).substr(consumed); }
++};
++
++inline std::optional<size_t> match_text(const ITokenizer& tokenizer,
++                                        std::span<const int32_t> previous,
++                                        std::span<const int32_t> canonical) {
++    TextCursor left{previous}, right{canonical};
++    while (!left.at_end()) {
++        if (right.at_end()) return std::nullopt;
++        if (left.at_boundary() && right.at_boundary() &&
++            left.tokens[left.next] == right.tokens[right.next]) {
++            ++left.next;
++            ++right.next;
++            continue;
++        }
++        if (!left.load(tokenizer) || !right.load(tokenizer)) return std::nullopt;
++        const auto a = left.remaining(), b = right.remaining();
++        const size_t bytes = std::min(a.size(), b.size());
++        if (a.substr(0, bytes) != b.substr(0, bytes)) return std::nullopt;
++        left.consumed += bytes;
++        right.consumed += bytes;
++    }
++    if (!right.at_boundary()) return std::nullopt;
++    return right.next;
++}
++
++inline bool placed_within(const GeneratedContinuationMedia& item, size_t begin, size_t size) {
++    return item.tok >= 0 && (size_t)item.tok >= begin && (size_t)item.tok <= size &&
++           item.tokens > 0 && item.tokens <= size - (size_t)item.tok;
++}
++
++}  // namespace generated_continuation_detail
++
++inline std::optional<GeneratedContinuationSplice>
++find_generated_continuation(const ITokenizer& tokenizer, const std::vector<int32_t>& previous,
++                            const std::vector<GeneratedContinuationMedia>& previous_media,
++                            const PromptInput& canonical, int64_t max_context) {
++    using namespace generated_continuation_detail;
++    const Qwen4FrameGrammar grammar;
++    if (previous.empty() || previous.back() != grammar.end || tokenizer.eos() != grammar.end ||
++        tokenizer.token_bytes(grammar.end) != "<|im_end|>" ||
++        !tokenizer.reply_bytes(grammar.end).empty() ||
++        previous.size() > (size_t)std::numeric_limits<int32_t>::max() ||
++        canonical.tokens.size() > (size_t)std::numeric_limits<int32_t>::max())
++        return std::nullopt;
++
++    const auto current_media = generated_continuation_media(canonical);
++    if ((canonical.media && current_media.size() != canonical.media->items.size()) ||
++        previous_media.size() > current_media.size())
++        return std::nullopt;
++    const std::span<const int32_t> old_ids(previous), new_ids(canonical.tokens);
++    size_t old_begin = 0, new_begin = 0;
++    GeneratedContinuationSplice splice;
++    splice.media_positions.reserve(current_media.size());
++    for (size_t i = 0; i < previous_media.size(); ++i) {
++        const auto& old_item = previous_media[i];
++        const auto& new_item = current_media[i];
++        if (!placed_within(old_item, old_begin, old_ids.size() - 1) ||
++            !placed_within(new_item, new_begin, new_ids.size()) || !old_item.same_item(new_item))
++            return std::nullopt;
++        const size_t new_text = new_item.tok - new_begin;
++        if (match_text(tokenizer, old_ids.subspan(old_begin, old_item.tok - old_begin),
++                       new_ids.subspan(new_begin, new_text)) != new_text ||
++            !std::ranges::equal(old_ids.subspan(old_item.tok, old_item.tokens),
++                                new_ids.subspan(new_item.tok, new_item.tokens)))
++            return std::nullopt;
++        splice.media_positions.push_back(old_item.tok);
++        old_begin = old_item.tok + old_item.tokens;
++        new_begin = new_item.tok + new_item.tokens;
++    }
++
++    size_t new_limit = new_ids.size();
++    if (current_media.size() > previous_media.size()) {
++        const auto& next = current_media[previous_media.size()];
++        if (!placed_within(next, new_begin, new_ids.size())) return std::nullopt;
++        new_limit = next.tok;
++    }
++    const auto matched = match_text(tokenizer, old_ids.subspan(old_begin),
++                                    new_ids.subspan(new_begin, new_limit - new_begin));
++    if (!matched) return std::nullopt;
++    const size_t cut = new_begin + *matched;
++    /* The replayed EOS must close the previous turn, followed by a new user or tool frame. */
++    if (new_limit - cut < 3 || new_ids[cut] != grammar.newline || new_ids[cut + 1] != grammar.start ||
++        (new_ids[cut + 2] != grammar.user && new_ids[cut + 2] != grammar.tool))
++        return std::nullopt;
++    splice.canonical_prefix_end = cut;
++    splice.delta = (int64_t)old_ids.size() - (int64_t)cut;
++    const int64_t input_tokens = (int64_t)new_ids.size() + splice.delta;
++    if (input_tokens > std::numeric_limits<int32_t>::max() ||
++        (max_context > 0 && input_tokens >= max_context))
++        return std::nullopt;
++    new_begin = cut;
++    for (size_t i = previous_media.size(); i < current_media.size(); ++i) {
++        const auto& item = current_media[i];
++        if (!placed_within(item, new_begin, new_ids.size())) return std::nullopt;
++        splice.media_positions.push_back((int32_t)(item.tok + splice.delta));
++        new_begin = item.tok + item.tokens;
++    }
++    return splice;
++}
++
++/* Apply only to the canonical input used to find the splice. The caller maps attribution ranges
++ * once it has checked that they are on the retained suffix. */
++inline void apply_generated_continuation(const std::vector<int32_t>& previous,
++                                         const GeneratedContinuationSplice& splice,
++                                         PromptInput* prompt) {
++    std::vector<int32_t> tokens;
++    tokens.reserve((int64_t)prompt->tokens.size() + splice.delta);
++    tokens.insert(tokens.end(), previous.begin(), previous.end());
++    tokens.insert(tokens.end(), prompt->tokens.begin() + splice.canonical_prefix_end, prompt->tokens.end());
++    prompt->tokens = std::move(tokens);
++    if (prompt->history_end > 0 && prompt->history_end >= (int64_t)splice.canonical_prefix_end)
++        prompt->history_end += splice.delta;
++    else
++        prompt->history_end = 0;
++    if (prompt->media) {
++        auto media = std::make_shared<mm::PromptMedia>();
++        media->items = prompt->media->items;
++        for (size_t i = 0; i < media->items.size(); ++i)
++            media->items[i].tok = splice.media_positions[i];
++        media->layout();
++        prompt->media = std::move(media);
++    }
++}
++
++}  // namespace rad::server
+diff --git a/core/server/iface.h b/core/server/iface.h
+index d586535..f4f28d5 100644
+--- a/core/server/iface.h
++++ b/core/server/iface.h
+@@ -15,6 +15,7 @@
+ 
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <string_view>
+ #include <vector>
+@@ -26,6 +27,7 @@ namespace gen { struct Request; struct AudioRequest; class AudioTicket; struct V
+                 struct ShapeRequest; struct ShapeGenInfo;
+                 struct FilterRequest; struct FilterInfo; struct ClipRestorationRequest; }
+ namespace mm { struct Frame; struct Item; struct AacTrack; }
++struct PrefixPreview;
+ namespace server {
+ 
+ /* The ordered DOM (util/json.h), not a sorted one: a tool's parameter schema is rendered into
+@@ -104,6 +106,7 @@ struct SessionStat {
+     int64_t     snap_bytes = 0;
+     /* The prefix a return skips: the deepest snapshot's position (IdleTiers::SessionInfo). */
+     int64_t     resume_tokens = 0;
++    int64_t     disk_tokens = 0;
+     bool        moving = false;   /* a transfer is outstanding */
+     /* The runtime LoRA the conversation's last turn ran under; "" for the base. A session's
+      * turns may name different adapters -- this is the newest one, not a constraint. */
+@@ -142,16 +145,28 @@ struct RequestStat {
+     int64_t     kv_blocks = 0;    /* summed over the paged groups: they are disjoint allocations */
+     /* Context held, on the token axis the paged groups share (not their sum). */
+     int64_t     kv_tokens = 0;
++    int64_t     vram_tokens = -1, ram_tokens = -1;
++    int64_t     disk_saved_tokens = -1;  /* verified durable coverage of the submitted prompt */
+     int32_t     n_draft = 0;
+     int32_t     slot = -1;
+     /* The runtime LoRA this row runs under; "" for the base. */
+     std::string lora;
+     /* The request's session label (OpenAI session_id or Anthropic metadata.user_id); "" when unset. */
+-    std::string session_id;
++    std::string session_id, request_nonce;
+     double      age_s = 0;
++    double      phase_elapsed_ms = -1;    /* negative if unavailable */
++    bool        waiting_for_slot = false;
++    const char* scheduler_phase = nullptr;
++    std::string blocking_session_id;
+     double      ttft_s = -1;       /* negative until the first token */
+     double      prefill_s = -1;    /* first token minus admission; negative until both */
+     double      decode_tps = 0;
++    int64_t     last_round_ns = 0;
++    int64_t     round_interval_ns = 0;
++    double      acceptance_rate_3s = -1;
++    int64_t     draft_tokens = 0;
++    int64_t     accepted_tokens = 0;
++    std::optional<CacheLoadProgress> cache_load_progress;
+ };
+ 
+ class IScheduler {
+@@ -167,6 +182,7 @@ public:
+         for (Request& r : rs) ids->push_back(submit(std::move(r)));
+     }
+     virtual void         cancel(uint64_t id) = 0;
++    virtual void         chat_tool_outcome(uint64_t, bool) {}
+     virtual SchedMetrics metrics() const = 0;
+ 
+     /* The HTTP thread is done with this request's sink; the scheduler may drop the Request it
+@@ -189,6 +205,11 @@ public:
+      * cache's references is safe against a running step (blocks a live sequence holds stay
+      * allocated), but it takes the scheduler's lock because a step may be inserting into the map. */
+     virtual int64_t reset_prefix_cache() { return RAD_E_UNSUPPORTED; }
++    virtual int preview_prefix(const std::vector<int32_t>&, PrefixPreview*, const std::string&,
++                               const mm::PromptMedia*) const {
++        return RAD_E_UNSUPPORTED;
++    }
++    virtual uint64_t prefix_preview_revision() const { return 0; }
+ 
+     /* Live concurrency cap (`POST /admin/max-in-flight`, #667): 0 when not supported. */
+     virtual int64_t max_in_flight() const { return 0; }
+@@ -248,6 +269,8 @@ class IDetokenizer {
+ public:
+     virtual ~IDetokenizer() = default;
+     virtual std::string push(int32_t token) = 0;
++    /* Raw bytes contributed by pushes, including bytes not yet released as complete UTF-8. */
++    virtual std::optional<std::string_view> sampled_text() const { return std::nullopt; }
+     virtual std::string flush() = 0;
+     /* True once the decoder itself swallowed a stop string. core/text's Detokenizer, built with
+      * the stop strings, never emits one, so the server cannot find it in the text and relies on
+@@ -436,10 +459,13 @@ struct ReplyDelta {
+         CallBegin,   /* text: the function name; `call` is the new call's index */
+         CallArgs,    /* text: an arguments delta for call `call` */
+         CallEnd,     /* call `call` is closed */
++        CallArgumentPreview, /* provisional JSON field bytes, or empty to clear */
+     };
+     Kind        kind = Content;
+     uint32_t    call = 0;
+     std::string text;
++    bool        reset = false; /* the first preview delta for this field */
++    std::string field = {};   /* only for CallArgumentPreview */
+ };
+ 
+ /* One choice's reply, read once, in order, as it is generated. feed() appends generated text and
+@@ -450,12 +476,15 @@ public:
+     virtual ~IReplyReader() = default;
+     virtual void feed(std::string_view text, std::vector<ReplyDelta>* out) = 0;
+     virtual void finish(std::vector<ReplyDelta>* out) = 0;
++    virtual void enable_argument_preview() {}
+     /* The whole reply, once finish() has run. */
+     virtual ParsedMessage message() const = 0;
+     /* After finish(): the content with an open last call (ParsedMessage::open_call) restored as
+      * text, i.e. the content before the call plus the call's own bytes from `reply` (the whole
+      * text fed). The content alone when no call is open. */
+     virtual std::string content_with_open_call(std::string_view reply) const = 0;
++    virtual size_t reasoning_close_at() const { return std::string::npos; }
++    virtual std::optional<std::pair<size_t, size_t>> wrapped_call_span(size_t) const { return std::nullopt; }
+ };
+ 
+ /* A request's reply format. Each choice opens its own reader. A request that sent no tools gets
+@@ -464,6 +493,8 @@ class IReplyParser {
+ public:
+     virtual ~IReplyParser() = default;
+     virtual std::unique_ptr<IReplyReader> open() const = 0;
++    /* Qwen wrapper receipts require this exact reply format. Value is its initial reasoning state. */
++    virtual std::optional<bool> qwen_block_format() const { return std::nullopt; }
+ };
+ 
+ /* Compiled-grammar program cache telemetry. */
+diff --git a/core/server/metrics.cpp b/core/server/metrics.cpp
+index 51b6bce..35b6792 100644
+--- a/core/server/metrics.cpp
++++ b/core/server/metrics.cpp
+@@ -233,6 +233,15 @@ void Metrics::sample(const SchedMetrics& m) {
+     c_prefix_expired_.advance_to(m.prefix_expired);
+     c_prefix_ckpt_expired_.advance_to(m.prefix_ckpt_expired);
+     c_prefix_released_.advance_to(m.prefix_released);
++    c_disk_writes_.advance_to(m.prefix_disk_writes);
++    c_disk_bytes_written_.advance_to(m.prefix_disk_bytes_written);
++    c_disk_skipped_.advance_to(m.prefix_disk_skipped);
++    c_disk_reads_.advance_to(m.prefix_disk_reads);
++    c_disk_bytes_read_.advance_to(m.prefix_disk_bytes_read);
++    c_disk_verify_failures_.advance_to(m.prefix_disk_verify_failures);
++    c_disk_evictions_.advance_to(m.prefix_disk_evictions);
++    g_disk_used_.set((double)m.prefix_disk_used_bytes);
++    g_disk_cap_.set((double)m.prefix_disk_cap_bytes);
+     c_prefix_ckpt_released_.advance_to(m.prefix_ckpt_released);
+     c_prefix_ckpt_dead_.advance_to(m.prefix_ckpt_dead);
+     for (int f = 0; f < kDropFroms; ++f)
+@@ -583,6 +592,32 @@ std::string Metrics::render() const {
+     w.counter("radiance:prefix_cache_ckpt_expired_total",
+               "Prefix-cache linear-state checkpoints taken out by --prefix-cache-ttl.", L,
+               c_prefix_ckpt_expired_.get());
++    if (g_disk_cap_.get() > 0) {
++        /* The durable disk tier (--prefix-cache-disk-dir). Bytes written track the journal drive's
++         * wear against its SMART Data Units Written. */
++        w.counter("radiance:prefix_disk_writes_total", "Disk-tier slots written.", L,
++                  c_disk_writes_.get());
++        w.counter("radiance:prefix_disk_bytes_written_total",
++                  "Committed disk-tier payload bytes after encoding.", L,
++                  c_disk_bytes_written_.get());
++        w.counter("radiance:prefix_disk_skipped_total",
++                  "Disk writes skipped because the writer's queue was full.", L,
++                  c_disk_skipped_.get());
++        w.counter("radiance:prefix_disk_reads_total", "Disk-tier slots read back.", L,
++                  c_disk_reads_.get());
++        w.counter("radiance:prefix_disk_bytes_read_total", "Encoded disk-tier payload bytes read.", L,
++                  c_disk_bytes_read_.get());
++        w.counter("radiance:prefix_disk_verify_failures_total",
++                  "Disk slots that failed their header or payload check (each served as a miss).",
++                  L, c_disk_verify_failures_.get());
++        w.counter("radiance:prefix_disk_evictions_total",
++                  "Disk-tier slots given up for capacity or --prefix-cache-disk-ttl.", L,
++                  c_disk_evictions_.get());
++        w.gauge("radiance:prefix_disk_used_bytes", "Bytes of disk-tier slots in use.", L,
++                g_disk_used_.get());
++        w.gauge("radiance:prefix_disk_capacity_bytes", "The disk tier's preallocated size.", L,
++                g_disk_cap_.get());
++    }
+     /* Why snapshots went, and why hits were cut: a hybrid server that re-prefills long prompts
+      * shows it here before the linear hit rate says so. */
+     {
+diff --git a/core/server/metrics.h b/core/server/metrics.h
+index 9410acc..b7f65e7 100644
+--- a/core/server/metrics.h
++++ b/core/server/metrics.h
+@@ -203,6 +203,9 @@ private:
+     Counter c_prefix_released_, c_prefix_ckpt_released_;
+     Counter c_prefix_ckpt_dead_;
+     Counter c_kv_dropped_[kDropFroms][kDropWhys], c_preempted_tokens_;
++    Counter c_disk_writes_, c_disk_bytes_written_, c_disk_skipped_, c_disk_reads_, c_disk_bytes_read_;
++    Counter c_disk_verify_failures_, c_disk_evictions_;
++    Gauge   g_disk_used_, g_disk_cap_;
+     Counter c_ckpt_retired_, c_ckpt_lru_, c_ckpt_refused_;
+     Counter c_cut_no_snapshot_, c_cut_window_, c_cut_adopt_, c_cut_resumed_below_, c_cut_tokens_;
+     Counter c_restore_cuts_;
+diff --git a/core/server/oai.cpp b/core/server/oai.cpp
+index 1d6e719..ee5cfd4 100644
+--- a/core/server/oai.cpp
++++ b/core/server/oai.cpp
+@@ -5,6 +5,7 @@
+ #include "rad_internal.h"
+ #include "mm/processor.h"
+ #include "server/adapters/nemotron35.h"
++#include "text/tokenizer.h"
+ 
+ #include "util/json.h"
+ #include "util/rowpool.h"
+@@ -412,7 +413,7 @@ const Guarded kGuarded[] = {
+       "merging the reasoning into the content is `reasoning_format: \"none\"` here" },
+ };
+ 
+-int vet_keys(const json& body, Endpoint ep, ApiError* err, bool native = false) {
++int vet_keys(const json& body, Endpoint ep, ApiError* err, bool native = false, bool quiet = false) {
+     std::string ignored;
+     for (auto it = body.begin(); it != body.end(); ++it) {
+         const std::string& k = it.key();
+@@ -441,7 +442,7 @@ int vet_keys(const json& body, Endpoint ep, ApiError* err, bool native = false)
+                 return RAD_E_UNSUPPORTED;
+             }
+         }
+-        if (!guarded) ignored += (ignored.empty() ? "" : ", ") + k;
++        if (!quiet && !guarded) ignored += (ignored.empty() ? "" : ", ") + k;
+     }
+     if (!ignored.empty()) RAD_DEBUG("request fields ignored: %s", ignored.c_str());
+     return RAD_OK;
+@@ -940,6 +941,15 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
+      * /sessions and the dashboard. A non-string value is ignored. */
+     auto sid = b.find("session_id");
+     if (sid != b.end() && sid->is_string()) r->session_label = session_label_of(sid->get<std::string>());
++    const auto read_opaque_id = [&](const char* key) -> std::string {
++        const auto entry = b.find(key);
++        if (entry == b.end() || !entry->is_string()) return {};
++        const auto& value = entry->get_ref<const std::string&>();
++        return value.size() == 32 && value.find_first_not_of("0123456789abcdef") == std::string::npos
++            ? value : std::string();
++    };
++    r->request_nonce = read_opaque_id("coherence_request_nonce");
++    r->answer_owner = read_opaque_id("coherence_answer");
+ 
+     /* The windowed no-repeat-ngram ban (core/sample/sampler.h): `ngram_ban_n` is the banned
+      * n-gram's length and `ngram_window` how far back it looks; the checkpoint's own generation
+@@ -1037,17 +1047,8 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
+         if (!so->is_object()) { *err = err_bad("stream_options", "expected an object"); return RAD_E_INVAL; }
+         bool iu = false;
+         if (!get_bool(*so, "include_usage", &iu, err)) return RAD_E_INVAL;
+-        r->include_usage = iu;
+-        /* Continuous stats would put a usage object on every chunk; this server sends it in
+-         * the final chunk only, so asking for more is refused rather than dropped. */
+-        bool cont = false;
+-        if (!get_bool(*so, "continuous_usage_stats", &cont, err)) return RAD_E_INVAL;
+-        if (cont) {
+-            *err = err_unsupported("stream_options.continuous_usage_stats",
+-                                   "usage is sent in the final chunk only; send "
+-                                   "`stream_options.include_usage`");
+-            return RAD_E_UNSUPPORTED;
+-        }
++        if (!get_bool(*so, "continuous_usage_stats", &r->continuous_usage, err)) return RAD_E_INVAL;
++        r->include_usage = iu || r->continuous_usage;
+     }
+     /* OpenRouter's spelling of the same ask, at the top level. */
+     auto uo = b.find("usage");
+@@ -1720,7 +1721,7 @@ static bool spells_media_marker(const json& v, bool allow_content_markers = fals
+  * `media` as (kind, bytes) in the order the markers appear in the rendered prompt. */
+ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits& lim,
+                                std::vector<std::pair<MediaKind, std::vector<uint8_t>>>* media,
+-                               ApiError* err) {
++                               ApiError* err, bool cache_preview = false) {
+     if (!messages.is_array()) { *err = err_bad("messages", "expected an array"); return RAD_E_INVAL; }
+     if (messages.empty()) { *err = err_bad("messages", "must not be empty"); return RAD_E_INVAL; }
+ 
+@@ -1797,6 +1798,20 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
+             if (type == "thinking" || type == "reasoning" || type == "reasoning_text" ||
+                 type == "redacted_thinking")
+                 continue;
++            if (cache_preview) {
++                const bool image = type == "image_url" || type == "input_image";
++                const bool other_media = type == "video_url" || type == "input_video" ||
++                                         type == "audio_url" || type == "input_audio";
++                if (other_media) {
++                    *err = err_not_implemented("cache preview supports text and image input");
++                    return RAD_E_UNSUPPORTED;
++                }
++                if (image && (!lim.allow_image || !d.mm || !d.mm->accepts(MediaKind::Image))) {
++                    *err = err_not_implemented("cache preview cannot prepare this image");
++                    err->code = "cache_preview_media_unavailable";
++                    return RAD_E_UNSUPPORTED;
++                }
++            }
+             /* Media parts (read_media_part) become a media_marker part, not text: the chat layer
+              * joins text parts with a newline but a marker with nothing, matching the model's own
+              * template (<|vision_end|> runs straight into the following text). As text, each
+@@ -2217,15 +2232,18 @@ static int parse_logprobs(const json& b, const OaiLimits& lim, Endpoint ep, OaiR
+ int64_t chat_history_end(const ITokenizer& tok, const std::string& rendered,
+                          const std::string& generation_prompt, const std::vector<int32_t>& tokens,
+                          int64_t lead,
+-                         const std::vector<std::pair<size_t, size_t>>* input_spans) {
++                         const std::vector<std::pair<size_t, size_t>>* input_spans,
++                         int64_t* encode_ns) {
+     if (generation_prompt.empty() || generation_prompt.size() >= rendered.size() ||
+         !rendered.ends_with(generation_prompt) || lead < 0 || lead > (int64_t)tokens.size())
+         return 0;
++    const uint64_t encode_begin = rad_mono_ns();
+     const size_t n = rendered.size() - generation_prompt.size();
+     const std::string prefix = rendered.substr(0, n);
+     const std::vector<int32_t> h = input_spans && !input_spans->empty()
+         ? tok.encode_no_special_spans(prefix, false, slice_spans(*input_spans, 0, n))
+         : tok.encode(prefix, false, /*parse_special=*/true);
++    if (encode_ns) *encode_ns = rad_mono_ns() - encode_begin;
+     const int64_t end = lead + (int64_t)h.size();
+     if (h.empty() || end >= (int64_t)tokens.size() ||
+         !std::equal(h.begin(), h.end(), tokens.begin() + lead))
+@@ -2233,11 +2251,14 @@ int64_t chat_history_end(const ITokenizer& tok, const std::string& rendered,
+     return end;
+ }
+ 
+-int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
+-                       OaiRequest* out, ApiError* err) {
+-    json b;
+-    RAD_TRY(parse_request_object(body, lim, &b, err));
+-    RAD_TRY(vet_keys(b, Endpoint::Chat, err));
++enum class ChatParseMode { Generation, CachePreview, ToolGrammarWarmup };
++
++static int parse_chat_object(json b, const OaiDeps& d, const OaiLimits& lim,
++                             OaiRequest* out, ApiError* err, ChatParseMode mode) {
++    const bool cache_preview = mode == ChatParseMode::CachePreview;
++    const bool warm_grammar = mode == ChatParseMode::ToolGrammarWarmup;
++    const bool quiet = cache_preview || warm_grammar;
++    RAD_TRY(vet_keys(b, Endpoint::Chat, err, /*native=*/false, quiet));
+     if (!read_return_tokens(b, false, out, err)) return RAD_E_INVAL;
+ 
+     begin_request(out, Endpoint::Chat, "chatcmpl-", lim);
+@@ -2279,7 +2300,7 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
+             }
+         }
+     }
+-    if (messages.is_array()) {
++    if (!quiet && messages.is_array()) {
+         out->n_messages = (int)messages.size();
+         for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+             if (!it->is_object() || !it->contains("role") || it->at("role") != "user") continue;
+@@ -2454,9 +2475,13 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
+         }
+     }
+     out->tools_present = !tools.empty();
++    if (warm_grammar && !out->tools_present) {
++        *err = err_bad("tools", "provide at least one enabled function tool");
++        return RAD_E_INVAL;
++    }
+ 
+     ChatRenderOptions opt;
+-    opt.quiet = lim.probe;
++    opt.quiet = lim.probe || quiet;
+     opt.tool_choice = tool_choice;
+     opt.tool_name = named;
+     opt.parallel_tool_calls = parallel;
+@@ -2550,8 +2575,11 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
+      * parse_thinking's template defaults. */
+     if (!rfmt.empty()) opt.reasoning_format = rfmt;
+ 
++    const bool observe_prefill = !cache_preview && opt.add_generation_prompt && out->stream &&
++                                 out->include_usage && out->n == 1;
++    const size_t attached_images = observe_prefill ? tool_image_sidecar_size(messages) : 0;
+     std::vector<std::pair<MediaKind, std::vector<uint8_t>>> media;
+-    RAD_TRY(lower_content_parts(messages, d, lim, &media, err));
++    RAD_TRY(lower_content_parts(messages, d, lim, &media, err, cache_preview));
+     if (!media.empty() && (spells_media_marker(tools) ||
+                            (b.contains("chat_template_kwargs") &&
+                             spells_media_marker(b["chat_template_kwargs"])))) {
+@@ -2565,7 +2593,9 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
+ 
+     ChatRender render;
+     std::string why;
++    const uint64_t render_begin = rad_mono_ns();
+     const int rs = d.chat->apply(messages, tools, opt, &render, &why);
++    const int64_t render_ns = rad_mono_ns() - render_begin;
+     if (rs < 0) {
+         *err = template_refusal(opt, lim, rs, why);
+         return rs;
+@@ -2584,6 +2614,14 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
+         return RAD_E_UNSUPPORTED;
+     }
+ 
++    if (warm_grammar) {
++        out->sp.grammar = std::move(render.grammar);
++        RAD_TRY(compile_grammar(d, out, "tools", err));
++        if (out->sp.grammar_program) return RAD_OK;
++        *err = err_unsupported("tools", "this model produced no compilable tool grammar");
++        return RAD_E_UNSUPPORTED;
++    }
++
+     /* What the render decided. A tool-calling template may return a grammar when none went in;
+      * it is lazy, so the reply is free prose until a call starts. Dropping `grammar_lazy` would
+      * force every reply to be a tool call. */
+@@ -2612,22 +2650,28 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
+         out->stops_after = render.think_close;
+ 
+     /* The grammar may be the caller's or the template's own. */
+-    RAD_TRY(compile_grammar(d, out, out->tools_present ? "tools" : "grammar", err));
++    if (!cache_preview)
++        RAD_TRY(compile_grammar(d, out, out->tools_present ? "tools" : "grammar", err));
+ 
+     const std::string& rendered = render.prompt;
+ 
+     PromptInput p;
++    p.template_render_ns = render_ns;
+     if (media.empty()) {
+         /* add_special is false: the template renders the model's special tokens; BOS is placed
+          * below. Control tokens inside caller-supplied message/tool spans are tokenised as
+          * ordinary text so user content cannot inject control tokens. */
++        const uint64_t encode_begin = rad_mono_ns();
+         p.tokens = d.tok->encode_no_special_spans(rendered, false, render.input_spans);
++        p.tokenize_ns = rad_mono_ns() - encode_begin;
+         p.text = rendered;
+     } else {
+         MediaOpts mo;
+         mo.image_mode = out->image_mode;
+         mo.image_base_size = out->image_base_size;
+         mo.image_size = out->image_size;
++        // This is the host processor. It determines exact token positions and
++        // image content keys. Only scheduler admission runs the vision encoder.
+         RAD_TRY(tokenize_with_media(rendered, d, media, mo, &p, err, &render.input_spans));
+     }
+     /* A tokenizer that states add_bos gets exactly one BOS in front. The render drops a BOS the
+@@ -2655,12 +2699,14 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
+      * a block before the assistant prefix (a reasoning effort, which may change every turn) moves
+      * that point further from the prompt's end. The scheduler snapshots the linear state there
+      * (Request::history_end). A media prompt's tokens are not its text's, so it is left out. */
+-    if (media.empty() && opt.add_generation_prompt) {
++    if (!cache_preview && media.empty() && opt.add_generation_prompt) {
+         p.history_end = chat_history_end(*d.tok, rendered, render.generation_prompt, p.tokens, lead,
+-                                         &render.input_spans);
++                                         &render.input_spans, &p.history_tokenize_ns);
+         RAD_DEBUG("chat: generation prompt of %zu bytes; the history ends at token %lld of %zu",
+                   render.generation_prompt.size(), (long long)p.history_end, p.tokens.size());
+     }
++    if (observe_prefill)
++        p.prefill = prefill_ranges(messages, render, *d.tok, p, attached_images);
+     RAD_TRY(clamp_max_tokens(p.tokens.size(), lim, "messages", out, err));
+     if (out->sp.thinking_min_tokens > 0) {
+         /* The body minimum still needs its closer and at least one answer token. A reply that has
+@@ -2680,6 +2726,31 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
+     return RAD_OK;
+ }
+ 
++int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
++                       OaiRequest* out, ApiError* err, bool cache_preview) {
++    json b;
++    RAD_TRY(parse_request_object(body, lim, &b, err));
++    return parse_chat_object(std::move(b), d, lim, out, err,
++                             cache_preview ? ChatParseMode::CachePreview : ChatParseMode::Generation);
++}
++
++int warm_chat_tool_grammar(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
++                           ApiError* err) {
++    json b;
++    RAD_TRY(parse_request_object(body, lim, &b, err));
++    if (!vet_known_fields(b, { "model", "tools", "tool_choice", "parallel_tool_calls",
++                               "response_format", "add_generation_prompt", "reasoning_format",
++                               "chat_template_kwargs", "reasoning_effort", "reasoning", "thinking",
++                               "enable_thinking", "preserve_thinking" },
++                          "tool grammar warmup", err) || !names_loaded_model(b, lim.model_id, err))
++        return RAD_E_INVAL;
++    /* The template derives the assistant prefix from a new turn. The tool definitions and
++     * options take the regular chat render and compile path, with a fixed local user turn. */
++    b["messages"] = json::array({ {{"role", "user"}, {"content", "Hello"}} });
++    OaiRequest r;
++    return parse_chat_object(std::move(b), d, lim, &r, err, ChatParseMode::ToolGrammarWarmup);
++}
++
+ /* ================================================================== completions */
+ 
+ int precheck_request(const std::string& body, Endpoint ep, bool native, ApiError* err,
+@@ -3371,6 +3442,11 @@ static json usage_json(const UsageOut& u) {
+         c["reasoning_tokens"] = u.reasoning;
+         o["completion_tokens_details"] = c;
+     }
++    if (!u.query_prefill.is_null()) o["qwen_query_prefill"] = u.query_prefill;
++    if (!u.tool_prefill.is_null()) o["qwen_tool_prefill"] = u.tool_prefill;
++    if (!u.generated_blocks.is_null()) o["qwen_generated_blocks"] = u.generated_blocks;
++    if (!u.tool_batch_start.is_null()) o["qwen_tool_batch_start"] = u.tool_batch_start;
++    if (!u.request_timing.is_null()) o["qwen_request_timing"] = u.request_timing;
+     return o;
+ }
+ 
+@@ -3404,7 +3480,8 @@ json timings_json(const TimingsOut& t) {
+ 
+ /* OpenAI's completion object of type `object` around `choices`, as JSON text. */
+ static std::string completion_object(const OaiRequest& r, const char* object, json choices,
+-                                     const UsageOut& u, const TimingsOut& t) {
++                                     const UsageOut& u, const TimingsOut& t,
++                                     const json* argument_preview = nullptr) {
+     json o;
+     o["id"] = r.id;
+     o["object"] = object;
+@@ -3413,12 +3490,12 @@ static std::string completion_object(const OaiRequest& r, const char* object, js
+     if (!r.system_fingerprint.empty()) o["system_fingerprint"] = r.system_fingerprint;
+     o["choices"] = std::move(choices);
+     o["usage"] = usage_json(u);
++    if (argument_preview) o["usage"]["qwen_tool_argument_previews"] = json::array({*argument_preview});
+     if (t.valid) o["timings"] = timings_json(t);
+     return o.dump();
+ }
+ 
+-/* The usage chunk for `stream_options.include_usage`, on both endpoints. OpenAI's contract: an
+- * empty choices array, after the last content chunk and before [DONE]. Only `object` differs. */
++/* OpenAI usage events use an empty choices array. Only `object` differs by endpoint. */
+ static std::string usage_chunk(const OaiRequest& r, const UsageOut& u, const TimingsOut& t,
+                                const char* object) {
+     return sse_event(completion_object(r, object, json::array(), u, t));
+@@ -3432,6 +3509,18 @@ std::string chat_usage_chunk(const OaiRequest& r, const UsageOut& u, const Timin
+     return usage_chunk(r, u, t, "chat.completion.chunk");
+ }
+ 
++std::string chat_argument_preview_chunk(const OaiRequest& r, const UsageOut& u, const json& row) {
++    json choice = {{"index", 0}, {"delta", json::object()}, {"finish_reason", nullptr}};
++    return sse_event(completion_object(r, "chat.completion.chunk",
++                                       json::array({choice}), u, TimingsOut(), &row));
++}
++
++std::string prefill_usage_chunk(const OaiRequest& r, const UsageOut& u) {
++    const json role = {{"index", 0}, {"delta", {{"role", "assistant"}, {"content", nullptr}}},
++                       {"finish_reason", nullptr}};
++    return sse_event(completion_object(r, "chat.completion.chunk", json::array({role}), u, {}));
++}
++
+ static json lp_bytes(const std::string& b) {
+     json a = json::array();
+     for (unsigned char c : b) a.push_back((int)c);
+@@ -3879,6 +3968,8 @@ bool ReplyStream::absorb(const ReplyDelta& d) {
+         return true;
+     case ReplyDelta::CallEnd:
+         return true;
++    case ReplyDelta::CallArgumentPreview:
++        return false;
+     }
+     return false;
+ }
+@@ -4037,6 +4128,25 @@ void ChatDeltaStream::open_role(std::string& out) {
+ std::string ChatDeltaStream::emit(const std::vector<ReplyDelta>& ev) {
+     std::string out;
+     for (const ReplyDelta& d : ev) {
++        if (d.kind == ReplyDelta::CallArgumentPreview) {
++            if (d.call >= last_.tool_calls.size() || d.call >= 128) continue;
++            const std::string& name = last_.tool_calls[d.call].name;
++            if (d.text.empty()) {
++                argument_previews_.push_back({{"index", d.call}, {"name", name}, {"text", ""}});
++                continue;
++            }
++            // Split exceptional batches into chunks below the client's limit, on UTF-8 boundaries.
++            for (size_t at = 0; at < d.text.size();) {
++                size_t end = std::min(at + 32 * 1024, d.text.size());
++                while (end < d.text.size() && ((unsigned char)d.text[end] & 0xc0) == 0x80)
++                    --end;
++                argument_previews_.push_back({{"index", d.call}, {"name", name}, {"field", d.field}, {"format", "json"},
++                    {"delta", utf8_sanitize(std::string_view(d.text).substr(at, end - at))},
++                    {"reset", d.reset && at == 0}});
++                at = end;
++            }
++            continue;
++        }
+         if (!absorb(d) || d.kind == ReplyDelta::CallEnd) continue;
+         /* The functions API has one call; any further call is not sent. */
+         if (legacy_ && (d.kind == ReplyDelta::CallBegin || d.kind == ReplyDelta::CallArgs) &&
+@@ -4089,6 +4199,7 @@ std::string ChatDeltaStream::emit(const std::vector<ReplyDelta>& ev) {
+             out += "}}]}";
+             break;
+         case ReplyDelta::CallEnd:
++        case ReplyDelta::CallArgumentPreview:
+             break;
+         }
+         delta_close(out);
+diff --git a/core/server/oai.h b/core/server/oai.h
+index ab529cb..227a84c 100644
+--- a/core/server/oai.h
++++ b/core/server/oai.h
+@@ -10,6 +10,8 @@
+  * field is ignored, as llama.cpp and vLLM do (oai.cpp, key vetting).
+  */
+ #pragma once
++
++#include "server/prefill.h"
+ #include "iface.h"
+ #include "rad_core.h"
+ #include "sink.h"
+@@ -18,6 +20,7 @@
+ #include <map>
+ #include <memory>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ namespace rad {
+@@ -77,6 +80,8 @@ struct PromptInput {
+     /* Where the rendered chat history ends in `tokens`, before the template's generation prompt
+      * (Request::history_end); 0 when unknown or not a chat prompt. */
+     int64_t              history_end = 0;
++    PrefillAttribution   prefill;
++    int64_t template_render_ns = -1, tokenize_ns = -1, history_tokenize_ns = -1;
+ };
+ 
+ struct OaiRequest {
+@@ -88,6 +93,7 @@ struct OaiRequest {
+     ApiShape shape = ApiShape::OpenAI;
+     bool stream = false;
+     bool include_usage = false;   /* stream_options.include_usage */
++    bool continuous_usage = false; /* stream_options.continuous_usage_stats */
+     /* llama.cpp's streaming extras: `timings` on every chunk, not only the last; and
+      * `prompt_progress` chunks while the prompt is read. */
+     bool timings_per_token = false;
+@@ -95,6 +101,7 @@ struct OaiRequest {
+     /* The client's conversation name (OpenRouter's `session_id`), "" if none; only a label on
+      * /sessions. */
+     std::string session_label;
++    std::string request_nonce, answer_owner;
+     /* The build, as OpenAI's and llama.cpp's `system_fingerprint`. */
+     std::string system_fingerprint;
+ 
+@@ -159,6 +166,10 @@ struct OaiRequest {
+     std::string peer;             /* the handler sets it from the transport; "" in-process */
+     int64_t     t_received_ns = -1;   /* HttpRequest::t_received_ns, for timings' ttft and total */
+     bool parse_tools = false;
++    bool chat_scheduling = false;
++    bool capture_generated_history = false;
++    const char* generated_history_decision = nullptr;
++    size_t generated_history_tokens = 0;
+     /* The reply parser this request's render produced. Per request, not per server: it binds the
+      * model's format to the tools this call sent, so concurrent requests may need different
+      * parsers. */
+@@ -370,7 +381,10 @@ KeyPolicy request_key_policy();
+ 
+ /* Parse. `body` is the raw request body; a malformed body is a 400 that says where. */
+ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
+-                       OaiRequest* out, ApiError* err);
++                       OaiRequest* out, ApiError* err, bool cache_preview = false);
++/* Prepare the exact tool grammar for a synthetic new turn without tokenizing its prompt. */
++int warm_chat_tool_grammar(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
++                           ApiError* err);
+ /* Where a chat prompt's history ends in its tokens: the length of the rendered prompt less its
+  * generation prompt (ChatRender::generation_prompt), tokenised alone, when those tokens are exactly
+  * the prompt's first ones. `tokens` is `rendered` tokenised as the server sends it; `lead` the
+@@ -380,7 +394,8 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
+ int64_t chat_history_end(const ITokenizer& tok, const std::string& rendered,
+                          const std::string& generation_prompt, const std::vector<int32_t>& tokens,
+                          int64_t lead,
+-                         const std::vector<std::pair<size_t, size_t>>* input_spans = nullptr);
++                         const std::vector<std::pair<size_t, size_t>>* input_spans = nullptr,
++                         int64_t* encode_ns = nullptr);
+ /* `native` is llama-server's /completion: `return_tokens`, and a prompt array of strings and
+  * token ids mixed as one prompt, as llama-server reads it. */
+ int parse_completion_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
+@@ -473,6 +488,9 @@ struct UsageOut {
+      * completion_tokens_details.reasoning_tokens). -1 when the block cannot be counted; the
+      * breakdown is then left out. */
+     int64_t reasoning = -1;
++    json query_prefill, tool_prefill;
++    json generated_blocks, tool_batch_start;
++    json request_timing;
+ };
+ 
+ /* One request's timing, in llama.cpp's `timings` shape (read by proxies and dashboards built for
+@@ -550,13 +568,13 @@ std::string models_body(const std::vector<ModelCard>& cards);
+  * list of one, and its SDK reads `id` off the top level. */
+ std::string model_body(const ModelCard& m);
+ 
+-/* The usage chunk of each endpoint's stream: an SSE event with an empty choices array and only
+- * `usage`. Sent when stream_options.include_usage is set, once per stream after every choice's
+- * final chunk, since `n` choices share one prompt and one total. */
++/* An SSE event with an empty choices array and cumulative request usage. The final event
++ * follows all choices; continuous usage can also send advances before a buffered text delta. */
+ std::string text_usage_chunk(const OaiRequest& r, const UsageOut& u,
+                              const TimingsOut& t = TimingsOut());
+ std::string chat_usage_chunk(const OaiRequest& r, const UsageOut& u,
+                              const TimingsOut& t = TimingsOut());
++std::string chat_argument_preview_chunk(const OaiRequest& r, const UsageOut& u, const json& row);
+ /* The `timings` object, for a stream's final chunks. */
+ json timings_json(const TimingsOut& t);
+ 
+@@ -606,6 +624,10 @@ public:
+     /* The whole generation parsed (the non-streaming shape). Complete once push has been called
+      * with is_final. */
+     const ParsedMessage& parsed() const { return last_; }
++    size_t reasoning_close_at() const { return reader_ ? reader_->reasoning_close_at() : std::string::npos; }
++    std::optional<std::pair<size_t, size_t>> wrapped_call_span(size_t index) const {
++        return reader_ ? reader_->wrapped_call_span(index) : std::nullopt;
++    }
+     Finish adjusted_finish(Finish f) const;
+ 
+     /* llama.cpp's `timings_per_token`, for the shapes that carry timings. */
+@@ -616,6 +638,7 @@ public:
+     /* Generated token ids for the next chunk written (`token_ids`, OaiRequest::return_tokens),
+      * for the shapes that carry them; the others drop them. */
+     virtual void add_token_ids(const int32_t*, size_t) {}
++    virtual std::vector<json> take_argument_previews() { return {}; }
+ 
+ protected:
+     /* The bytes for the increments one push completed. Each emitter folds every increment into
+@@ -666,7 +689,11 @@ const char* anthropic_stop_reason(const OaiRequest& r, Finish f, const std::stri
+ class ChatDeltaStream final : public ReplyStream {
+ public:
+     ChatDeltaStream(const OaiRequest& r, int index, const IReplyParser* parser)
+-        : ReplyStream(r, index, parser), legacy_(r.legacy_functions) {}
++        : ReplyStream(r, index, parser), legacy_(r.legacy_functions) {
++        if (r.include_usage && r.n_choices() == 1 && !legacy_ && parser && reader_ &&
++            parser->qwen_block_format().has_value())
++            reader_->enable_argument_preview();
++    }
+     std::string first_chunk() override;
+     std::string started() override;
+     std::string final_chunk(Finish f, const TimingsOut& t, const UsageOut& u) override;
+@@ -680,6 +707,7 @@ public:
+     void add_logprobs(const std::string& elems) override;
+     /* `token_ids` on the next chunk out; they wait for a chunk as the logprobs do. */
+     void add_token_ids(const int32_t* ids, size_t n) override;
++    std::vector<json> take_argument_previews() override { return std::exchange(argument_previews_, {}); }
+ 
+ private:
+     std::string emit(const std::vector<ReplyDelta>& ev) override;
+@@ -697,6 +725,7 @@ private:
+     std::string head_;     /* `data: {...,"choices":[{"index":N,"delta":`, built on first use */
+     std::string timings_;  /* `"timings":{...}` for every delta chunk, or "" */
+     bool        legacy_;   /* OaiRequest::legacy_functions */
++    std::vector<json> argument_previews_;
+ };
+ 
+ /* Anthropic's events: message_start once the first token exists (started); each content block
+diff --git a/core/server/oai_anthropic.cpp b/core/server/oai_anthropic.cpp
+index aa6d46a..27800b2 100644
+--- a/core/server/oai_anthropic.cpp
++++ b/core/server/oai_anthropic.cpp
+@@ -919,6 +919,8 @@ std::string AnthropicStream::emit(const std::vector<ReplyDelta>& ev) {
+         case ReplyDelta::CallEnd:
+             close(out);
+             break;
++        case ReplyDelta::CallArgumentPreview:
++            break;
+         }
+     }
+     return out;
+diff --git a/core/server/oai_responses.cpp b/core/server/oai_responses.cpp
+index 4e1586f..b3b1723 100644
+--- a/core/server/oai_responses.cpp
++++ b/core/server/oai_responses.cpp
+@@ -540,6 +540,8 @@ std::string ResponsesStream::emit(const std::vector<ReplyDelta>& ev) {
+         case ReplyDelta::CallEnd:
+             close(out);
+             break;
++        case ReplyDelta::CallArgumentPreview:
++            break;
+         }
+     }
+     return out;
+diff --git a/core/server/prefill.cpp b/core/server/prefill.cpp
+new file mode 100644
+index 0000000..af60aa2
+--- /dev/null
++++ b/core/server/prefill.cpp
+@@ -0,0 +1,345 @@
++#include "server/prefill.h"
++
++#include "mm/processor.h"
++#include "server/oai.h"
++#include "server/sink.h"
++
++#include <algorithm>
++#include <optional>
++#include <string_view>
++#include <unordered_map>
++#include <unordered_set>
++
++namespace rad::server {
++namespace {
++
++struct ContentSpan {
++    size_t index;
++    std::string id, content;
++    size_t start = 0, end = 0;
++};
++
++constexpr std::string_view tool_image_title = "Attached image(s) from tool result:";
++
++std::string_view text_field(const Json& value, const char* key) {
++    const auto it = value.find(key);
++    return it != value.end() && it->is_string() ? it->get_ref<const std::string&>() : std::string_view{};
++}
++
++std::optional<std::string> plain_content(const Json& message) {
++    const auto it = message.find("content");
++    if (it == message.end() || it->is_null()) return std::string();
++    if (it->is_string()) return it->get<std::string>();
++    if (!it->is_array()) return std::nullopt;
++    std::string text;
++    for (const auto& part : *it) {
++        if (part.is_string()) {
++            text += part.get_ref<const std::string&>();
++        } else {
++            const auto field = part.find("text");
++            if (text_field(part, "type") != "text" || field == part.end() || !field->is_string())
++                return std::nullopt;
++            text += field->get_ref<const std::string&>();
++        }
++    }
++    return text;
++}
++
++/* Qwen4 renders trailing text-only tool responses in the assistant's call order. Keep wire indexes
++ * and IDs when the result records arrive in a different order. */
++bool sort_tools(const Json& assistant, std::vector<ContentSpan>* spans) {
++    const auto calls = assistant.find("tool_calls");
++    if (text_field(assistant, "role") != "assistant" || calls == assistant.end() ||
++        !calls->is_array() || calls->size() != spans->size()) return false;
++
++    std::unordered_map<std::string_view, size_t> source;
++    for (size_t i = 0; i < spans->size(); ++i)
++        if (!source.emplace((*spans)[i].id, i).second) return false;
++    std::vector<size_t> positions;
++    for (const auto& call : *calls) {
++        const auto at = source.find(text_field(call, "id"));
++        if (at == source.end()) return false;
++        positions.push_back(at->second);
++        source.erase(at);
++    }
++    std::vector<ContentSpan> ordered;
++    for (size_t i : positions) ordered.push_back(std::move((*spans)[i]));
++    *spans = std::move(ordered);
++    return true;
++}
++
++bool eat(std::string_view prompt, size_t* from, std::string_view text) {
++    if (*from < text.size() || prompt.substr(*from - text.size(), text.size()) != text) return false;
++    *from -= text.size();
++    return true;
++}
++
++/* Match the wire messages to the exact frames at the end of the rendered prompt. Only advance
++ * the boundaries once the whole group has matched. */
++std::vector<ContentSpan> match_frames(const Json& messages, std::string_view role,
++                                     std::string_view rendered, size_t* prior, size_t* at) {
++    const bool tools = role == "tool";
++    std::vector<ContentSpan> spans;
++    size_t begin = *prior;
++    while (begin && text_field(messages[begin - 1], "role") == role) {
++        const size_t i = --begin;
++        if (spans.size() == (tools ? 128 : 64)) return {};
++        auto content = plain_content(messages[i]);
++        const std::string_view id = text_field(messages[i], "tool_call_id");
++        if (!content || (tools && (id.empty() || id.size() > 512))) return {};
++        spans.push_back({i, tools ? std::string(id) : std::string(), std::move(*content)});
++    }
++    std::reverse(spans.begin(), spans.end());
++    if (spans.empty() || (tools && (!begin || !sort_tools(messages[begin - 1], &spans)))) return {};
++
++    const std::string_view open = tools ? "<|im_start|>tool\n" : "<|im_start|>user\n";
++    const std::string_view close = tools ? "\n<|im_end|>\n" : "<|im_end|>\n";
++    size_t from = *at;
++    for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
++        if (!eat(rendered, &from, close)) return {};
++        it->end = from;
++        if (!eat(rendered, &from, it->content)) return {};
++        it->start = from;
++        if (!eat(rendered, &from, open)) return {};
++    }
++    *prior = begin;
++    *at = from;
++    return spans;
++}
++
++/* Match the tokenized closing text and each of the final media expansions backwards. The
++ * earlier historical images are outside this walk. Positions include any prepended BOS. */
++bool rewind_tool_images(const ITokenizer& tokenizer, const PromptInput& prompt, std::string_view rendered,
++                        size_t marker_end, size_t n_images, size_t* n_media, size_t* at, size_t* token) {
++    for (size_t i = 0; i < n_images; ++i) {
++        const auto& media = prompt.media->items[--*n_media];
++        if (!media.item || media.tok < 0 || media.item->expand.empty()) return false;
++        const auto start = static_cast<size_t>(media.tok);
++        const auto& expand = media.item->expand;
++        if (start > *token || expand.size() > *token - start) return false;
++        while (*token > start + expand.size()) {
++            const auto bytes = tokenizer.token_bytes(prompt.tokens[--*token]);
++            if (bytes.empty() || !eat(rendered, at, bytes)) return false;
++        }
++        if (*at != marker_end || !eat(rendered, at, RAD_MEDIA_MARKER) ||
++            !std::equal(expand.begin(), expand.end(), prompt.tokens.begin() + start)) return false;
++        marker_end = *at;
++        *token = start;
++    }
++    return true;
++}
++
++}  // namespace
++
++size_t tool_image_sidecar_size(const Json& messages) {
++    if (!messages.is_array() || messages.size() < 3 || text_field(messages.back(), "role") != "user" ||
++        text_field(messages[messages.size() - 2], "role") != "tool") return 0;
++    const auto parts = messages.back().find("content");
++    if (parts == messages.back().end() || !parts->is_array() || parts->size() < 2 ||
++        text_field(parts->front(), "type") != "text" || text_field(parts->front(), "text") != tool_image_title)
++        return 0;
++    for (auto part = parts->begin() + 1; part != parts->end(); ++part) {
++        const auto url = part->find("image_url");
++        if (text_field(*part, "type") != "image_url" || url == part->end() ||
++            !text_field(*url, "url").starts_with("data:image/")) return 0;
++    }
++    return parts->size() - 1;
++}
++
++PrefillAttribution prefill_ranges(const Json& messages, const ChatRender& render,
++                                  const ITokenizer& tokenizer, const PromptInput& prompt,
++                                  size_t attached_images) {
++    if (!messages.is_array() || messages.empty() || render.generation_prompt.empty()) return {};
++    const std::string_view rendered = render.prompt;
++    size_t prior = messages.size(), at = rendered.size();
++    if (!eat(rendered, &at, render.generation_prompt)) return {};
++
++    size_t marker_end = 0;
++    if (attached_images) {
++        if (!eat(rendered, &at, "<|im_end|>\n")) return {};
++        marker_end = at;
++        for (size_t i = 0; i < attached_images; ++i)
++            if (!eat(rendered, &at, RAD_MEDIA_MARKER)) return {};
++        if (!eat(rendered, &at, tool_image_title) || !eat(rendered, &at, "<|im_start|>user\n")) return {};
++    }
++    if (attached_images) --prior;
++
++    std::vector<ContentSpan> queries;
++    if (!attached_images && text_field(messages.back(), "role") == "user") {
++        queries = match_frames(messages, "user", rendered, &prior, &at);
++        if (queries.empty()) return {};
++    }
++    const size_t user_frame = at;
++    auto tools = match_frames(messages, "tool", rendered, &prior, &at);
++    if (queries.empty() && tools.empty()) return {};
++
++    /* Read the admitted token suffix backwards. Every piece must reproduce the corresponding
++     * original bytes. If verification stops in the tool frames, a verified user suffix can
++     * still contribute a query receipt. */
++    const size_t first_frame = at;
++    at = rendered.size();
++    size_t first_token = prompt.tokens.size();
++    size_t n_media = prompt.media ? prompt.media->items.size() : 0;
++    if (attached_images > n_media ||
++        (attached_images && !rewind_tool_images(tokenizer, prompt, rendered, marker_end, attached_images,
++                                               &n_media, &at, &first_token))) return {};
++    std::vector<size_t> offsets{at};
++    // The tool text is contiguous up to the first attachment. Stop at the
++    // last historical expansion, leaving the history out of this batch.
++    size_t text_begin = 0;
++    if (n_media) {
++        const auto& last = prompt.media->items[n_media - 1];
++        text_begin = last.tok + last.item->expand.size();
++    }
++    while (at > first_frame && first_token > text_begin) {
++        const auto bytes = tokenizer.token_bytes(prompt.tokens[first_token - 1]);
++        if (bytes.empty() || !eat(rendered, &at, bytes)) break;
++        --first_token;
++        offsets.push_back(at);
++    }
++    std::reverse(offsets.begin(), offsets.end());
++
++    const auto ceiling = [&](size_t pos) {
++        return first_token + (std::lower_bound(offsets.begin(), offsets.end(), pos) - offsets.begin());
++    };
++    const auto floor = [&](size_t pos) {
++        return first_token + (std::upper_bound(offsets.begin(), offsets.end(), pos) - offsets.begin()) - 1;
++    };
++    PrefillAttribution result;
++    const auto add_ranges = [&](std::vector<ContentSpan>& spans, bool tool) {
++        for (auto& span : spans) {
++            size_t begin = tool ? ceiling(span.start) : floor(span.start);
++            size_t end = tool ? floor(span.end) : ceiling(span.end);
++            if (span.start == span.end || end <= begin) begin = end = 0;
++            result.ranges.push_back({span.index, std::move(span.id), begin, end});
++        }
++    };
++    if (!tools.empty() && at <= first_frame) {
++        result.prefix = floor(first_frame);
++        // A token touching the user frame belongs to the suffix. Tool counts contain only
++        // whole content tokens, so this cannot take a token from a tool's count.
++        if (!queries.empty()) result.suffix = prompt.tokens.size() - floor(user_frame);
++        add_ranges(tools, true);
++    }
++    if (at <= user_frame) add_ranges(queries, false);
++    return result;
++}
++
++const std::string& prefill_clock_id() {
++    static const std::string id = random_id("") + random_id("").substr(0, 8);
++    return id;
++}
++
++void add_prefill_receipts(const PromptInput& prompt, const Sink& sink, UsageOut* usage) {
++    const auto& attribution = prompt.prefill;
++    if (attribution.ranges.empty()) return;
++
++    const int64_t ready = sink.t_prompt_ready_ns(), admitted = sink.t_admitted_ns();
++    const int64_t input = sink.n_prompt(), cached = sink.n_cached();
++    if (admitted < 0 || ready < admitted || input != (int64_t)prompt.tokens.size() ||
++        cached < 0 || cached > input || attribution.prefix > prompt.tokens.size() ||
++        attribution.suffix > prompt.tokens.size()) return;
++
++    const auto uncached = [cached](size_t from, size_t to) -> int64_t {
++        return std::max<int64_t>(0, (int64_t)to - std::max((int64_t)from, cached));
++    };
++    const int64_t total = input - cached;
++    int64_t tool_tokens = 0, query_tokens = 0;
++    Json tools = Json::array(), messages = Json::array();
++    for (const auto& span : attribution.ranges) {
++        const int64_t count = uncached(span.first, span.last);
++        if (span.tool_call_id.empty()) {
++            messages.push_back({{"message_index", span.message_index}, {"tokens", count}});
++            query_tokens += count;
++        } else {
++            tools.push_back({{"tool_call_id", span.tool_call_id}, {"tokens", count}});
++            tool_tokens += count;
++        }
++    }
++
++    if (query_tokens > total) return;
++    const double prefill_ms = (ready - admitted) * 1e-6;
++    if (!tools.empty()) {
++        const int64_t prefix = uncached(0, attribution.prefix);
++        const int64_t suffix = uncached(prompt.tokens.size() - attribution.suffix, input);
++        const int64_t shared = total - prefix - suffix - tool_tokens;
++        if (shared < 0) return;
++        Json detail = {{"total_tokens", total}, {"shared_tokens", shared}, {"tools", std::move(tools)}};
++        if (prefix > 0) detail["prefix_tokens"] = prefix;
++        if (suffix > 0) detail["suffix_tokens"] = suffix;
++        if (total > 0) {
++            detail["prefill_ms"] = prefill_ms;
++            detail["prefill_started_ms"] = (sink.t_start_ns() + admitted) * 1e-6;
++            detail["clock_id"] = prefill_clock_id();
++        }
++        usage->tool_prefill = std::move(detail);
++    }
++    if (!messages.empty()) {
++        Json detail = {{"messages", std::move(messages)}};
++        if (total > 0) detail["prefill_ms"] = prefill_ms;
++        usage->query_prefill = std::move(detail);
++    }
++}
++
++Json request_timing(const OaiRequest& request, const Sink& sink, int64_t final_usage_ns) {
++    const int64_t start = sink.t_start_ns(), first = sink.t_first_token_ns(), last = sink.t_last_token_ns();
++    const int64_t admitted = sink.t_admitted_ns(), ready = sink.t_prompt_ready_ns();
++    Json result = {{"version", 1}};
++    if (request.generated_history_decision) {
++        result["generated_history"] = request.generated_history_decision;
++        result["generated_history_tokens"] = request.generated_history_tokens;
++    }
++    if (request.t_received_ns >= 0 && start >= request.t_received_ns)
++        result["body_to_sink_ms"] = (start - request.t_received_ns) * 1e-6;
++    if (request.prompts.size() == 1) {
++        const auto& prompt = request.prompts.front();
++        if (prompt.template_render_ns >= 0) result["template_render_ms"] = prompt.template_render_ns * 1e-6;
++        // A multimedia request's input path interleaves tokenization and media processing.
++        if (prompt.tokenize_ns >= 0) {
++            int64_t total = prompt.tokenize_ns;
++            if (prompt.history_tokenize_ns >= 0) {
++                result["history_tokenize_ms"] = prompt.history_tokenize_ns * 1e-6;
++                total += prompt.history_tokenize_ns;
++            }
++            result["tokenize_ms"] = total * 1e-6;
++        }
++        if (admitted >= 0 && prompt.media) {
++            std::unordered_set<const int64_t*> passes;
++            int64_t ns = 0, encoded = 0, hits = 0;
++            for (const auto& placement : prompt.media->items) {
++                const auto& image = *placement.item;
++                if (image.kind != mm::Kind::Image) continue;
++                hits += image.image_gpu_cache_hit;
++                encoded += !image.image_gpu_passes.empty();
++                for (const auto& pass : image.image_gpu_passes)
++                    if (passes.insert(pass.get()).second) ns += *pass;
++            }
++            if (encoded || hits) {
++                result["gpu_image_encode_ms"] = ns * 1e-6;
++                result["gpu_image_encoded_items"] = encoded;
++                result["gpu_image_cache_hit_items"] = hits;
++            }
++        }
++    }
++    if (admitted >= 0) {
++        result["sink_to_admit_ms"] = admitted * 1e-6;
++        if (ready >= admitted) result["admit_to_prompt_ready_ms"] = (ready - admitted) * 1e-6;
++        const auto& cache = *sink.admission_cache_time();
++        result["disk_wait_ms"] = cache.disk_wait_ns * 1e-6;
++        result["restore_submit_ms"] = cache.restore_submit_ns * 1e-6;
++        if (cache.last_fetch_id) {
++            result["disk_fetch_ms"] = cache.disk_fetch_ms;
++            result["disk_read_ms"] = cache.disk_read_ms;
++            result["disk_verify_ms"] = cache.disk_verify_ms;
++        }
++    }
++    if (first >= 0) {
++        result["sink_to_first_token_ms"] = first * 1e-6;
++        if (final_usage_ns >= 0) result["preempted_ms"] = sink.preempted_ns() * 1e-6;
++    }
++    if (last >= 0 && final_usage_ns >= start + last)
++        result["last_token_to_final_usage_ms"] = (final_usage_ns - start - last) * 1e-6;
++    return result;
++}
++
++}  // namespace rad::server
+diff --git a/core/server/prefill.h b/core/server/prefill.h
+new file mode 100644
+index 0000000..f59c3a7
+--- /dev/null
++++ b/core/server/prefill.h
+@@ -0,0 +1,42 @@
++#pragma once
++
++#include "util/json.h"
++
++#include <cstddef>
++#include <string>
++#include <vector>
++
++namespace rad::server {
++
++class ITokenizer;
++class Sink;
++struct ChatRender;
++struct OaiRequest;
++struct PromptInput;
++struct UsageOut;
++
++struct PrefillRange {
++    size_t message_index = 0;
++    std::string tool_call_id;
++    size_t first = 0, last = 0;
++};
++
++struct PrefillAttribution {
++    std::vector<PrefillRange> ranges;
++    size_t prefix = 0;  // Tokens before a matched tool batch.
++    size_t suffix = 0;  // Tokens from the first following user frame through the generation prompt.
++};
++
++/* Recognize the Pi attachment message before media lowering discards the wire part types. */
++size_t tool_image_sidecar_size(const Json& messages);
++
++/* Match wire messages to spans of the rendered prompt, using only its actual token IDs. */
++PrefillAttribution prefill_ranges(const Json& messages, const ChatRender& render,
++                                  const ITokenizer& tokenizer, const PromptInput& prompt,
++                                  size_t attached_images = 0);
++void add_prefill_receipts(const PromptInput& prompt, const Sink& sink, UsageOut* usage);
++Json request_timing(const OaiRequest& request, const Sink& sink, int64_t final_usage_ns);
++std::string prefill_usage_chunk(const OaiRequest& request, const UsageOut& usage);
++const std::string& prefill_clock_id();
++
++}  // namespace rad::server
+diff --git a/core/server/server.cpp b/core/server/server.cpp
+index 2bf662d..6ec6e32 100644
+--- a/core/server/server.cpp
++++ b/core/server/server.cpp
+@@ -1,6 +1,11 @@
++#include "qwen4_token_frames.h"
+ #include "server.h"
+ #include "loras.h"
+ #include "server_priv.h"
++#include "front.h"
++#include "generated_continuation.h"
++#include "prefill.h"
++#include "sched/chat_scheduling.h"
+ 
+ #include <cstdio>
+ #include "adapters/clef.h"
+@@ -15,6 +20,7 @@
+ #include "adapters/mica.h"
+ #include "rad_laya.h"
+ #include "json_partial.h"
++#include "mem/prefix.h"
+ #include "adapters/systemone.h"
+ #include "rad_internal.h"
+ #include "text/tokenizer.h"
+@@ -130,8 +136,14 @@ void Server::drain_graveyard(int timeout_ms) {
+  * balancers differ. */
+ void Server::register_routes() {
+     router_.post("/v1/chat/completions", [this](const HttpRequest& q) { return handle_chat(q); });
++    router_.post("/v1/chat/completions/cache-preview",
++                 [this](const HttpRequest& q) { return handle_cache_preview(q); });
++    router_.post("/v1/chat/completions/prefetch-snapshot",
++                 [this](const HttpRequest& q) { return handle_prefetch_snapshot(q); });
+     router_.post("/v1/completions",      [this](const HttpRequest& q) { return handle_completion(q); });
+     router_.post("/v1/embeddings",       [this](const HttpRequest& q) { return handle_embeddings(q); });
++    router_.post("/v1/chat/completions/warm-tool-grammar",
++                 [this](const HttpRequest& q) { return handle_warm_tool_grammar(q); });
+     router_.post("/rerank", [this](const HttpRequest& q) { return handle_rerank(q); });
+     router_.post("/v1/rerank", [this](const HttpRequest& q) { return handle_rerank(q); });
+     router_.post("/classify",    [this](const HttpRequest& q) { return handle_classify(q); });
+@@ -658,7 +670,9 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
+          * every choice of it starts from the same parcel. Plain text only: an adapter or a
+          * control vector changes what a block holds, and the prefill end ran neither. */
+         std::shared_ptr<KVParcel> parcel;
+-        if (lora_slot < 0 && !projection_on) parcel = handoff_prefill(r, p, gone);
++        const auto runs = sealed_input_enabled() && !r.prompts[p].media
++            ? qwen4_token_frames(r.prompts[p].tokens) : SealedRuns{};
++        if (runs.empty() && lora_slot < 0 && !projection_on) parcel = handoff_prefill(r, p, gone);
+         if (stopping_.load() || (gone && *gone && (*gone)())) {
+             gens->resize(first);
+             *err = err_overloaded(kLeaving);
+@@ -709,6 +723,10 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
+             rq.media = r.prompts[p].media;
+             rq.history_end = r.prompts[p].history_end;
+             rq.session_label = r.session_label;
++            rq.request_nonce = r.request_nonce;
++            rq.answer_owner = r.answer_owner;
++            rq.chat_scheduling = r.chat_scheduling;
++            rq.chat_tool_candidate = r.chat_scheduling && r.parse_tools && r.reply_parser;
+             rq.lora_slot = lora_slot;
+             rq.lora_uid = lora_uid;
+             rq.parcel_in = parcel;
+@@ -1047,10 +1065,17 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
+             progress = true;
+             for (size_t i = 0; i < n; ++i) {
+                 g.think.push(r.sp.reasoning, buf[i].token);
+-                if (r.shape == ApiShape::LlamaNative || r.return_tokens)
++                if (r.shape == ApiShape::LlamaNative || r.return_tokens || r.capture_generated_history)
+                     g.tokens.push_back(buf[i].token);
+                 std::string piece = g.detok->push(buf[i].token);
+                 if (!piece.empty()) g.text += piece;
++                if (g.generated && !g.generated->invalid) {
++                    auto& ends = g.generated->ends;
++                    const auto raw = g.detok->sampled_text();
++                    if (!raw) g.generated->invalid = true;
++                    else if (!raw->empty() && (ends.empty() || raw->size() > ends.back().bytes))
++                        ends.push_back({raw->size(), buf[i].sampled_ns});
++                }
+                 if (!r.want_logprobs) continue;
+                 LogprobEntry e;
+                 e.token = buf[i].token;
+@@ -1139,6 +1164,104 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
+ 
+ /* ------------------------------------------------------------------ usage */
+ 
++static std::string_view trim_generated_whitespace(std::string_view text) {
++    constexpr std::string_view whitespace = " \t\r\n\v\f";
++    const size_t first = text.find_first_not_of(whitespace);
++    if (first == std::string_view::npos) return {};
++    return text.substr(first, text.find_last_not_of(whitespace) - first + 1);
++}
++
++bool Server::Generation::update_generated_blocks() {
++    if (!generated || generated->invalid || !delta || generated->finalized ||
++        (!closed && generated->verified_bytes == emitted)) return false;
++    constexpr std::string_view think_open = "<think>", think_close = "</think>";
++    constexpr std::string_view tool_open = "<tool_call>", tool_close = "</tool_call>";
++    constexpr size_t max_tools = 128;
++    GeneratedBlocks& g = *generated;
++    const auto sampled = detok->sampled_text();
++    const std::string_view wire(text.data(), emitted);
++    const size_t checked = g.verified_bytes;
++    if (!sampled || sampled->size() < emitted || wire.substr(checked) != sampled->substr(checked, emitted - checked)) {
++        // The detokenizer replaced invalid bytes, so later parser offsets are no longer sampled offsets.
++        g.invalid = true;
++        return false;
++    }
++    g.verified_bytes = emitted;
++    g.finalized = closed;
++    const size_t before = g.counts.size();
++    const auto token_index = [&](size_t offset) -> std::optional<size_t> {
++        if (offset == 0) return 0;
++        const auto end = std::lower_bound(g.ends.begin(), g.ends.end(), offset,
++            [](const auto& t, size_t bytes) { return t.bytes < bytes; });
++        if (end == g.ends.end() || end->bytes != offset) return std::nullopt;
++        return (size_t)(end - g.ends.begin()) + 1;
++    };
++    const auto record = [&](json detail, size_t begin, size_t end, size_t timed_begin, size_t timed_end) {
++        const auto start_token = token_index(begin), end_token = token_index(end);
++        if (!start_token || !end_token || *end_token <= *start_token) return false;
++        detail["tokens"] = *end_token - *start_token;
++        const auto first = token_index(timed_begin), last = token_index(timed_end);
++        if (first && last && *last > *first) {
++            const int64_t from = g.ends[*first].sampled_ns, to = g.ends[*last - 1].sampled_ns;
++            if (from > 0 && to >= from) detail["elapsed_ms"] = (to - from) / 1e6;
++        }
++        g.counts.push_back(std::move(detail));
++        return true;
++    };
++    const auto& parsed = delta->parsed();
++    const size_t think_end = delta->reasoning_close_at();
++    if (!g.reasoning_reported && !parsed.reasoning.empty() && (closed || think_end != std::string::npos)) {
++        const size_t start = wire.substr(0, think_open.size()) == think_open ? think_open.size() : 0;
++        const size_t end = think_end == std::string::npos ? wire.size() : think_end;
++        if ((g.starts_reasoning || start > 0) && start <= end && end <= wire.size() &&
++            trim_generated_whitespace(wire.substr(start, end - start)) == trim_generated_whitespace(parsed.reasoning)) {
++            record({{"kind", "reasoning"}}, start, end, start, end);
++        }
++        g.reasoning_reported = true;
++    }
++
++    for (size_t index = g.tools_checked; index < std::min(parsed.tool_calls.size(), max_tools); ++index) {
++        auto span = delta->wrapped_call_span(index);
++        if (!span) break;  // The semantic call may be emitted before its outer close is read.
++        g.tools_checked = index + 1;
++        const auto [begin, end] = *span;
++        if (begin > end || end > wire.size() || end - begin < tool_open.size() + tool_close.size() ||
++            wire.substr(begin, tool_open.size()) != tool_open ||
++            wire.substr(end - tool_close.size(), tool_close.size()) != tool_close) continue;
++        if (!token_index(begin) || !token_index(end)) continue;
++        if (record({{"kind", "tool"}, {"index", index}}, begin + tool_open.size(), end - tool_close.size(), begin, end)) {
++            ++g.tools_verified;
++        }
++    }
++
++    if (closed && !parsed.content.empty()) {
++        const size_t begin = think_end == std::string::npos ? 0 : think_end + think_close.size();
++        size_t end = wire.size();
++        if (!parsed.tool_calls.empty()) {
++            const auto span = delta->wrapped_call_span(0);
++            if (span) end = span->first;
++        }
++        if (begin <= end && trim_generated_whitespace(wire.substr(begin, end - begin)) ==
++                            trim_generated_whitespace(parsed.content)) {
++            record({{"kind", "text"}}, begin, end, begin, end);
++        }
++    }
++
++    if (closed && (finish == Finish::Stop || finish == Finish::StopString) &&
++        g.tools_verified > 1 && g.tools_verified == parsed.tool_calls.size() && calls_complete(parsed)) {
++        const auto first = delta->wrapped_call_span(0);
++        if (first) {
++            const auto first_token = token_index(first->first);
++            if (first_token && *first_token < g.ends.size() && g.ends[*first_token].sampled_ns > 0) {
++                g.batch_start = {{"clock_id", prefill_clock_id()},
++                    {"started_ms", g.ends[*first_token].sampled_ns / 1e6}, {"call_count", g.tools_verified}};
++            }
++        }
++    }
++
++    return g.counts.size() != before;
++}
++
+ /* The request's token usage, shared by both paths. `n` choices share a prompt, so prompt and
+  * cached tokens count once per prompt. Reasoning is reported only when the block can be counted
+  * by token (ReasoningSpan); otherwise no breakdown rather than a misleading zero. */
+@@ -1363,6 +1486,8 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r)
+         }
+     }
+ 
++    if (r.chat_scheduling && gens.size() == 1)
++        deps_.sched->chat_tool_outcome(gens.front().id, overall == Finish::ToolCalls);
+     record(r, gens, overall);
+     retire(gens);
+     release(r.n_choices());
+@@ -1555,6 +1680,12 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
+                 : st->r.shape == ApiShape::Responses
+                     ? (ReplyStream*)new ResponsesStream(st->r, g.index, st->r.reply_parser.get())
+                     : (ReplyStream*)new ChatDeltaStream(st->r, g.index, st->r.reply_parser.get()));
++    if (r.endpoint == Endpoint::Chat && r.shape == ApiShape::OpenAI && r.continuous_usage &&
++        r.n_client_stops == 0 && st->gens.size() == 1 && r.reply_parser) {
++        const auto starts = r.reply_parser->qwen_block_format();
++        if (starts && st->gens[0].detok->sampled_text())
++            st->gens[0].generated.emplace().starts_reasoning = *starts;
++    }
+ 
+     HttpResponse res;
+     res.status = 200;
+@@ -1612,6 +1743,52 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
+         }
+ 
+         const bool progress = self->pump(st->gens, st->r);
++        const bool complete = self->all_done(st->gens);
++        if (!st->prefill_usage_sent && st->r.shape == ApiShape::OpenAI && st->r.include_usage &&
++            st->r.prompts.size() == 1 && st->gens.size() == 1) {
++            const auto& prompt = st->r.prompts.front();
++            const Sink& sink = *st->gens.front().sink;
++            UsageOut u;
++            add_prefill_receipts(prompt, sink, &u);
++            if (!u.query_prefill.is_null() || !u.tool_prefill.is_null()) {
++                u.prompt = sink.n_prompt();
++                u.cached = sink.n_cached();
++                out += prefill_usage_chunk(st->r, u);
++                st->prefill_usage_sent = true;
++                st->query_prefill_sent = !u.query_prefill.is_null();
++            }
++        }
++        const bool continuous = st->r.continuous_usage;
++        const bool startup_pending = !st->startup_timing_sent && st->r.endpoint == Endpoint::Chat &&
++            st->r.prompts.size() == 1 && st->gens.size() == 1;
++        if (progress && !complete && st->r.shape == ApiShape::OpenAI &&
++            (continuous || (startup_pending && st->query_prefill_sent))) {
++            UsageOut u = usage_of(st->r, st->gens);
++            if (u.completion > st->output_usage_sent) {
++                if (startup_pending) {
++                    const Sink& sink = *st->gens.front().sink;
++                    const auto arrival = st->r.t_received_ns;
++                    const auto admitted = sink.t_admitted_ns(), ready = sink.t_prompt_ready_ns();
++                    const auto first = sink.t_first_token_ns();
++                    // The decoder can publish its first token just before the prompt-ready mark.
++                    // Match the client's one millisecond tolerance for these adjacent timestamps.
++                    if (arrival >= 0 && sink.t_start_ns() >= arrival &&
++                        admitted >= 0 && ready >= admitted && first >= 0 && ready - first <= 1'000'000) {
++                        // Send startup timing before parser deltas, even when the query only requested final usage.
++                        u.request_timing = request_timing(st->r, sink, -1);
++                        st->startup_timing_sent = true;
++                    }
++                }
++                if (continuous || !u.request_timing.is_null()) {
++                    st->output_usage_sent = u.completion;
++                    // Usage can advance while the parser holds back a tool call or stop string.
++                    // The final frame reports the reasoning split once the stream has drained.
++                    u.reasoning = -1;
++                    out += st->r.endpoint == Endpoint::Chat ? chat_usage_chunk(st->r, u)
++                                                            : text_usage_chunk(st->r, u);
++                }
++            }
++        }
+         size_t maxstop = 0;
+         for (const auto& s : st->r.stop) maxstop = std::max(maxstop, s.size());
+ 
+@@ -1678,6 +1855,13 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
+                 }
+                 out += g.delta->push(std::string_view(g.text).substr(g.emitted, safe - g.emitted),
+                                      g.closed);
++                auto previews = g.delta->take_argument_previews();
++                if (!previews.empty() && !complete) {
++                    UsageOut u = usage_of(st->r, st->gens);
++                    u.reasoning = -1;
++                    for (const json& row : previews)
++                        out += chat_argument_preview_chunk(st->r, u, row);
++                }
+             } else if (st->r.shape == ApiShape::LlamaNative) {
+                 /* llama-server's native chunk: the new text, the ids that made it, the counts. */
+                 if (safe > g.emitted || g.tokens.size() > g.tokens_sent || lp_n) {
+@@ -1708,6 +1892,13 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
+                 if (!ids.empty()) g.tokens_sent = g.tokens.size();
+             }
+             g.emitted = safe;
++            if (g.update_generated_blocks() && !complete) {
++                UsageOut u = usage_of(st->r, st->gens);
++                u.reasoning = -1;
++                u.generated_blocks = g.generated->counts;
++                // The SDK can resolve a tool index only after its delta introduced the call ID.
++                out += chat_usage_chunk(st->r, u);
++            }
+             /* Of the sent entries only the last is read again (for where the next one starts);
+              * keeping all would hold ~1.7 KB per token at 20 alternatives for a long stream. */
+             if (g.lp_sent > 1) {
+@@ -1716,8 +1907,16 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
+             }
+         }
+ 
+-        if (self->all_done(st->gens)) {
+-            const UsageOut u = usage_of(st->r, st->gens);
++        if (complete) {
++            UsageOut u = usage_of(st->r, st->gens);
++            if (st->r.shape == ApiShape::OpenAI && st->r.include_usage &&
++                st->r.prompts.size() == 1 && st->gens.size() == 1)
++                add_prefill_receipts(st->r.prompts.front(), *st->gens.front().sink, &u);
++            if (st->gens.size() == 1 && st->gens[0].generated) {
++                const auto& generated = *st->gens[0].generated;
++                if (!generated.counts.empty()) u.generated_blocks = generated.counts;
++                u.tool_batch_start = generated.batch_start;
++            }
+             Finish overall = Finish::Stop;
+             bool any_failed = false;
+             bool any_sent = false;
+@@ -1763,6 +1962,8 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
+                     overall = outcome(overall, failed ? Finish::Error : g.finish);
+                 }
+             }
++            if (st->r.chat_scheduling && st->gens.size() == 1)
++                self->deps_.sched->chat_tool_outcome(st->gens.front().id, overall == Finish::ToolCalls);
+             /* The usage chunk (`stream_options.include_usage`, honoured on both endpoints).
+              * After the final chunks and before [DONE], where OpenAI puts it, and once per
+              * request: the `n` choices share one prompt and one total. Omit on zero-token chat
+@@ -1770,6 +1971,9 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
+             if (st->r.include_usage && st->r.shape == ApiShape::OpenAI &&
+                 !(st->r.endpoint == Endpoint::Chat && any_failed && !any_sent)) {
+                 const TimingsOut t = timings_of(st->gens, st->r.t_received_ns);
++                if (st->r.endpoint == Endpoint::Chat && st->r.shape == ApiShape::OpenAI &&
++                    st->r.prompts.size() == 1 && st->gens.size() == 1)
++                    u.request_timing = request_timing(st->r, *st->gens.front().sink, sink_now_ns());
+                 out += st->r.endpoint == Endpoint::Chat ? chat_usage_chunk(st->r, u, t)
+                                                         : text_usage_chunk(st->r, u, t);
+             }
+@@ -1794,6 +1998,8 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
+     };
+ 
+     res.on_close = [self, st](bool ok) {
++        if (st->r.capture_generated_history)
++            self->finish_generated_history(st->r, ok && st->done_sent ? &st->gens.front() : nullptr);
+         if (!st->done_sent) {
+             /* The peer went away or the write failed: cancel now so the blocks are freed. */
+             self->cancel_all(st->gens, true);
+@@ -1832,6 +2038,19 @@ std::optional<HttpResponse> Server::refuse_text(const std::string& peer, ApiShap
+     return error_response(err_not_implemented(why), peer, shape);
+ }
+ 
++HttpResponse Server::handle_warm_tool_grammar(const HttpRequest& req) {
++    if (auto no = refuse_text(req.peer)) return *no;
++    if (!odeps_.chat || !odeps_.grammar)
++        return error_response(err_not_implemented("this model has no tool grammar compiler"), req.peer);
++    ApiError err;
++    if (warm_chat_tool_grammar(req.body, odeps_, lim_, &err) < 0)
++        return error_response(err, req.peer);
++    metrics_.observe_http(200);
++    auto response = HttpResponse::json_body(200, R"({"status":"warmed"})");
++    response.set_header("Cache-Control", "no-store");
++    return response;
++}
++
+ HttpResponse Server::handle_chat(const HttpRequest& req) {
+     if (auto no = refuse_text(req.peer)) return *no;
+     OaiRequest r;
+@@ -1841,6 +2060,79 @@ HttpResponse Server::handle_chat(const HttpRequest& req) {
+     return serve(req, r);
+ }
+ 
++std::string Server::cache_preview_revision(uint64_t revision) const {
++    return cache_preview_instance_ + '-' + std::to_string(revision);
++}
++
++HttpResponse Server::handle_prefetch_snapshot(const HttpRequest& req) {
++    const auto refuse = [&](const ApiError& e) { return error_response(e, req.peer); };
++    json body;
++    ApiError error;
++    if (parse_request_object(req.body, lim_, &body, &error) < 0) return refuse(error);
++    const auto model = body.find("model");
++    if (model == body.end() || !model->is_string() || *model != opt_.model_id)
++        return refuse(err_bad("model", "snapshot prefetch requires the loaded base model"));
++    const auto label = body.find("session_id");
++    if (label == body.end() || !label->is_string())
++        return refuse(err_bad("session_id", "snapshot prefetch requires a saved session id"));
++    const std::string& id = label->get_ref<const std::string&>();
++    if (id.size() != 74 || id.compare(0, 10, "coherence-") != 0 ||
++        id.find_first_not_of("0123456789abcdef", 10) != std::string::npos)
++        return refuse(err_bad("session_id", "snapshot prefetch requires a Pi session id"));
++    if (!deps_.prefetch_session)
++        return refuse(err_not_implemented("this deployment has no disk snapshot prefetch"));
++    auto result = HttpResponse::json_body(200, json_dump({{"scheduled", deps_.prefetch_session(id)}}));
++    result.set_header("Cache-Control", "no-store");
++    return result;
++}
++
++HttpResponse Server::handle_cache_preview(const HttpRequest& req) {
++    auto reply = [this](int status, std::string body) {
++        metrics_.observe_http(status);
++        HttpResponse res = HttpResponse::json_body(status, std::move(body));
++        res.set_header("Cache-Control", "no-store");
++        return res;
++    };
++    auto refuse = [&](const ApiError& e) { return reply(e.status, e.dump()); };
++    if (!opt_.prefix_cache || !deps_.sched || !deps_.tok || !deps_.chat)
++        return refuse(err_not_implemented("this deployment has no supported chat prefix cache"));
++
++    OaiRequest r;
++    ApiError err;
++    if (parse_chat_request(req.body, odeps_, lim_, &r, &err, /*cache_preview=*/true) < 0)
++        return refuse(err);
++    const bool projection_on = r.control_vector >= 0 ? r.control_vector == 1
++        : deps_.control_vector.get_default && deps_.control_vector.get_default();
++    if (r.model != opt_.model_id || projection_on)
++        return refuse(err_not_implemented("cache preview supports the base model without adapters "
++                                          "or control vectors"));
++
++    r.chat_scheduling = scheduled_chat(req, r);
++    prepare_generated_history(r, true);
++    const auto& prompt = r.prompts.front();
++    const auto& tokens = prompt.tokens;
++    PrefixPreview result;
++    const auto label = r.chat_scheduling ? r.session_label : std::string{};
++    const int status = deps_.sched->preview_prefix(tokens, &result, label, prompt.media.get());
++    if (status == RAD_E_STATE) {
++        err.status = 503;
++        err.type = "service_unavailable";
++        err.message = "cache index is busy";
++        return refuse(err);
++    }
++    if (status == RAD_E_UNSUPPORTED)
++        return refuse(err_not_implemented("this deployment has no supported chat prefix cache"));
++    if (status < 0) return refuse(err_internal("cache preview failed"));
++    return reply(200, json_dump({{"input_tokens", tokens.size()},
++                                {"matched_tokens", result.matched_tokens},
++                                {"memory_matched_tokens", result.memory_matched_tokens},
++                                {"vram_tokens", result.vram_tokens},
++                                {"ram_tokens", result.ram_tokens},
++                                {"disk_saved_tokens", result.disk_saved_tokens},
++                                {"disk_restore_pending", result.matched_tokens > result.memory_matched_tokens},
++                                {"cache_revision", cache_preview_revision(result.revision)}}));
++}
++
+ /* llama-server's /apply-template and its token count. Both parse exactly as /v1/chat/completions
+  * does (same defaults, same refusals) and stop before queueing, so they report the prompt a chat
+  * request would run. */
+@@ -1899,12 +2191,144 @@ HttpResponse Server::handle_messages(const HttpRequest& req) {
+     return serve(req, r);
+ }
+ 
++bool Server::scheduled_chat(const HttpRequest& req, const OaiRequest& r) const {
++    return r.endpoint == Endpoint::Chat && r.shape == ApiShape::OpenAI &&
++        r.n_choices() == 1 && !coherence_chat_id(r.session_label).empty() &&
++        deps_.front && deps_.front->caller_is_operator(req);
++}
++
++struct Server::GeneratedHistory {
++    std::vector<int32_t> tokens;
++    std::vector<GeneratedContinuationMedia> media;
++    int32_t image_mode, image_base_size, image_size;
++};
++
++static constexpr size_t kGeneratedHistoryChats = 8;
++static constexpr size_t kGeneratedHistoryTokens = 1u << 20;
++
++void Server::prepare_generated_history(OaiRequest& r, bool preview) {
++    if (!opt_.generated_token_continuation || !r.chat_scheduling || r.model != opt_.model_id ||
++        (!preview && !r.stream) || r.ignore_eos || r.n_client_stops || !r.continued.empty() ||
++        !r.control_vector_name.empty() || !r.control_vector_name2.empty() ||
++        deps_.tok->eos() != Qwen4FrameGrammar{}.end ||
++        r.control_vector > 0 || (r.control_vector < 0 && deps_.control_vector.get_default &&
++                                deps_.control_vector.get_default())) return;
++    auto& prompt = r.prompts.front();
++    if (prompt.tokens.size() >= kGeneratedHistoryTokens) return;
++
++    std::shared_ptr<const GeneratedHistory> previous;
++    {
++        std::lock_guard guard(generated_history_mu_);
++        auto slot = generated_history_.find(r.session_label);
++        if (!preview && slot == generated_history_.end()) {
++            if (generated_history_.size() >= kGeneratedHistoryChats) {
++                auto victim = generated_history_.end();
++                for (auto it = generated_history_.begin(); it != generated_history_.end(); ++it) {
++                    if (!it->second.active && (victim == generated_history_.end() ||
++                        it->second.last_used < victim->second.last_used)) victim = it;
++                }
++                if (victim == generated_history_.end()) return;
++                generated_history_.erase(victim);
++            }
++            slot = generated_history_.try_emplace(r.session_label).first;
++        }
++        if (slot == generated_history_.end()) return;
++        auto& entry = slot->second;
++        if (!preview) {
++            entry.last_used = ++generated_history_clock_;
++            entry.overlapped |= ++entry.active > 1;
++            r.capture_generated_history = true;
++        }
++        if (entry.overlapped || entry.active > (preview ? 0u : 1u)) {
++            r.generated_history_decision = "overlap";
++            return;
++        }
++        previous = entry.history;
++    }
++    r.generated_history_decision = "no_completed_history";
++    if (!previous) return;
++    r.generated_history_decision = "history_changed";
++    if (!previous->media.empty() && (r.image_mode != previous->image_mode ||
++        r.image_base_size != previous->image_base_size || r.image_size != previous->image_size)) return;
++    auto splice = find_generated_continuation(*deps_.tok, previous->tokens, previous->media,
++                                               prompt, 0);
++    if (!splice) return;
++    const int64_t adjusted = (int64_t)prompt.tokens.size() + splice->delta;
++    if (adjusted > (int64_t)kGeneratedHistoryTokens ||
++        (opt_.max_ctx > 0 && adjusted >= opt_.max_ctx)) {
++        r.generated_history_decision = "context_limit";
++        return;
++    }
++    if (splice->canonical_prefix_end == previous->tokens.size() &&
++        std::equal(previous->tokens.begin(), previous->tokens.end(), prompt.tokens.begin())) {
++        r.generated_history_decision = "already_exact";
++        r.generated_history_tokens = previous->tokens.size();
++        return;
++    }
++
++    auto& attribution = prompt.prefill;
++    if ((attribution.prefix && attribution.prefix < splice->canonical_prefix_end) ||
++        (attribution.suffix && prompt.tokens.size() - attribution.suffix < splice->canonical_prefix_end) ||
++        std::any_of(attribution.ranges.begin(), attribution.ranges.end(), [&](const PrefillRange& range) {
++            return range.first != range.last && range.first < splice->canonical_prefix_end;
++        })) {
++        r.generated_history_decision = "attribution_crosses_boundary";
++        return;
++    }
++    apply_generated_continuation(previous->tokens, *splice, &prompt);
++    if (attribution.prefix) attribution.prefix = (size_t)((int64_t)attribution.prefix + splice->delta);
++    for (auto& range : attribution.ranges) {
++        if (range.first == range.last) continue;
++        range.first = (size_t)((int64_t)range.first + splice->delta);
++        range.last = (size_t)((int64_t)range.last + splice->delta);
++    }
++    if (!preview && opt_.max_ctx > 0)
++        r.max_tokens = (int32_t)std::min<int64_t>(r.max_tokens, opt_.max_ctx - adjusted);
++    r.generated_history_decision = "sampled_prefix_preserved";
++    r.generated_history_tokens = previous->tokens.size();
++}
++
++void Server::finish_generated_history(const OaiRequest& r, const Generation* completed) {
++    std::shared_ptr<GeneratedHistory> history;
++    const auto& prompt = r.prompts.front();
++    if (completed && completed->finish == Finish::Stop && !completed->tokens.empty() &&
++        completed->tokens.back() == deps_.tok->eos() &&
++        (int64_t)completed->tokens.size() == completed->sink->n_produced() &&
++        (int64_t)prompt.tokens.size() == completed->sink->n_prompt() &&
++        completed->tokens.size() <= kGeneratedHistoryTokens - prompt.tokens.size()) {
++        history = std::make_shared<GeneratedHistory>();
++        history->tokens.reserve(prompt.tokens.size() + completed->tokens.size());
++        history->tokens.insert(history->tokens.end(), prompt.tokens.begin(), prompt.tokens.end());
++        history->tokens.insert(history->tokens.end(), completed->tokens.begin(), completed->tokens.end());
++        history->media = generated_continuation_media(prompt);
++        history->image_mode = r.image_mode;
++        history->image_base_size = r.image_base_size;
++        history->image_size = r.image_size;
++        if (prompt.media && history->media.size() != prompt.media->items.size()) history.reset();
++    }
++    std::lock_guard guard(generated_history_mu_);
++    const auto slot = generated_history_.find(r.session_label);
++    if (slot == generated_history_.end() || !slot->second.active) return;
++    auto& entry = slot->second;
++    if (history && !entry.overlapped) entry.history = std::move(history);
++    if (!--entry.active) entry.overlapped = false;
++}
++
+ HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
+     r.peer = req.peer;
++    const bool pi_request = r.endpoint == Endpoint::Chat && r.shape == ApiShape::OpenAI &&
++        r.n_choices() == 1 && deps_.front && deps_.front->caller_is_operator(req);
++    r.chat_scheduling = pi_request && !coherence_chat_id(r.session_label).empty();
++    if (!pi_request) r.request_nonce.clear();
++    if (!r.chat_scheduling) r.answer_owner.clear();
+     if (auto no = admit(r.n_choices(), req.peer, r.shape, r.prompts.size() > 1 ? "prompt" : "n"))
+         return *no;
++    prepare_generated_history(r, false);
+     log_admitted(r);
+-    return r.stream ? streaming_completion(req, r) : blocking_completion(req, r);
++    if (!r.stream) return blocking_completion(req, r);
++    auto response = streaming_completion(req, r);
++    if (r.capture_generated_history && !response.on_close) finish_generated_history(r, nullptr);
++    return response;
+ }
+ 
+ /* llama-server's native /completion: the completions parser with llama-server's prompt forms,
+diff --git a/core/server/server.h b/core/server/server.h
+index 51aedce..71c3b9b 100644
+--- a/core/server/server.h
++++ b/core/server/server.h
+@@ -37,6 +37,7 @@
+ #include <mutex>
+ #include <optional>
+ #include <string>
++#include <unordered_map>
+ #include <vector>
+ 
+ namespace rad {
+@@ -63,6 +64,7 @@ struct Deps {
+     ITokenizer*       tok     = nullptr;   /* required */
+     IChatTemplate*    chat    = nullptr;   /* absent -> /v1/chat/completions is 501 */
+     IGrammarCompiler* grammar = nullptr;   /* absent -> response_format is 501 */
++    std::function<bool(const std::string&)> prefetch_session;
+     IEmbedder*        embed   = nullptr;   /* absent -> /v1/embeddings is 501 */
+     IMultimodal*      mm      = nullptr;   /* absent -> image and audio parts are 501 */
+     IImageGen*        images  = nullptr;   /* absent -> the images endpoints are 501 */
+@@ -225,6 +227,7 @@ struct ServerOptions {
+     std::string kv_cache_dtype;
+     int64_t     kv_block_size = 0;
+     bool        prefix_cache = false;
++    bool        generated_token_continuation = false;
+     int64_t     prefix_cache_mib = 0;
+     int64_t     default_max_tokens = 0;     /* 0: what the context leaves (OaiLimits) */
+     int64_t     max_tokens_cap = 0;         /* 0: none */
+@@ -411,6 +414,16 @@ private:
+     struct VideoJob;           /* videos.cpp */
+     struct ShapeJob;           /* shapes.cpp */
+     struct StreamState;
++    struct GeneratedHistory;
++    struct GeneratedHistorySlot {
++        std::shared_ptr<const GeneratedHistory> history;
++        uint64_t last_used = 0;
++        size_t active = 0;
++        bool overlapped = false;
++    };
++    std::mutex generated_history_mu_;
++    std::unordered_map<std::string, GeneratedHistorySlot> generated_history_;
++    uint64_t generated_history_clock_ = 0;
+ 
+     static UsageOut usage_of(const OaiRequest& r, const std::vector<Generation>& gens);
+     static TimingsOut timings_of(const Sink* const* sinks, size_t n, int64_t received_ns);
+@@ -420,6 +433,13 @@ private:
+ 
+     /* ------------------------------------------------------------------ server.cpp */
+     HttpResponse handle_chat(const HttpRequest& req);
++    bool scheduled_chat(const HttpRequest& req, const OaiRequest& r) const;
++    void prepare_generated_history(OaiRequest& r, bool preview);
++    void finish_generated_history(const OaiRequest& r, const Generation* completed);
++    HttpResponse handle_cache_preview(const HttpRequest& req);
++    HttpResponse handle_warm_tool_grammar(const HttpRequest& req);
++    HttpResponse handle_prefetch_snapshot(const HttpRequest& req);
++    std::string cache_preview_revision(uint64_t revision) const;
+     HttpResponse handle_completion(const HttpRequest& req);
+     HttpResponse handle_messages(const HttpRequest& req);
+     HttpResponse handle_responses(const HttpRequest& req);
+@@ -683,6 +703,7 @@ private:
+     std::atomic<bool>    stopping_{false};
+     std::atomic<bool>    stuck_told_{false};   /* the stuck device's E line is out (handle_ping) */
+     int64_t              started_at_ = 0;
++    const std::string     cache_preview_instance_ = random_id("");
+     /* Seconds from the top of Engine::start() to the moment the server began listening; 0 until
+      * note_ready(). */
+     int64_t              startup_s_ = 0;
+diff --git a/core/server/server_priv.h b/core/server/server_priv.h
+index ebcfe31..d4ef564 100644
+--- a/core/server/server_priv.h
++++ b/core/server/server_priv.h
+@@ -22,6 +22,18 @@ struct Server::Generation {
+     std::shared_ptr<void>         lora_hold;
+     std::unique_ptr<IDetokenizer> detok;
+     std::unique_ptr<ReplyStream> delta;   /* chat streaming only, in the request's API shape */
++    struct GeneratedBlocks {
++        struct TokenEnd { size_t bytes; int64_t sampled_ns; };
++        std::vector<TokenEnd> ends;
++        size_t verified_bytes = 0;
++        size_t tools_checked = 0;
++        size_t tools_verified = 0;
++        bool starts_reasoning = false, invalid = false, reasoning_reported = false, finalized = false;
++        json counts = json::array();
++        json batch_start;
++    };
++    std::optional<GeneratedBlocks> generated;
++    bool update_generated_blocks();
+     uint64_t    id = 0;
+     int         index = 0;
+     int         prompt_index = 0;
+@@ -51,6 +63,10 @@ struct Server::StreamState {
+     OaiRequest              r;
+     std::vector<Generation> gens;
+     std::function<bool()>   peer_closed;
++    int64_t output_usage_sent = 0;
++    bool prefill_usage_sent = false;
++    bool query_prefill_sent = false;
++    bool startup_timing_sent = false;
+     bool opened = false;
+     bool done_sent = false;
+     bool released = false;
+diff --git a/core/server/sink.cpp b/core/server/sink.cpp
+index e342b56..02b4ebc 100644
+--- a/core/server/sink.cpp
++++ b/core/server/sink.cpp
+@@ -1,4 +1,5 @@
+ #include "sink.h"
++#include "sched/metrics_common.h"
+ #include "rad_internal.h"
+ 
+ #include <algorithm>
+@@ -71,7 +72,8 @@ bool Sink::push(int32_t token, const TokenLogprobs* lp, int64_t now) {
+         return false;
+     }
+     const size_t slot = (size_t)(h & mask_);
+-    ring_[slot] = SinkToken{ token, lp ? lp->logprob : 0.0f, 0 };
++    const int64_t sampled_ns = now >= 0 ? now : now_ns();
++    ring_[slot] = SinkToken{ token, lp ? lp->logprob : 0.0f, 0, sampled_ns };
+     if (alt_w_ > 0) {
+         const int n = lp ? std::min(lp->n_top, alt_w_) : 0;
+         for (int j = 0; j < n; ++j)
+@@ -80,7 +82,7 @@ bool Sink::push(int32_t token, const TokenLogprobs* lp, int64_t now) {
+     }
+     head_.store(h + 1, std::memory_order_release);
+ 
+-    const int64_t t_now = (now >= 0 ? now : now_ns()) - t_start_ns_;
++    const int64_t t_now = sampled_ns - t_start_ns_;
+     if (h == 0) t_first_.store(t_now, std::memory_order_release);
+     t_last_.store(t_now, std::memory_order_release);
+     /* After t_last_, so a reader that sees the preemption also sees the token that bounds it. */
+@@ -126,6 +128,7 @@ void Sink::set_prompt_stats(int32_t n_prompt, int32_t n_cached) {
+     if (n_prompt_.load(std::memory_order_relaxed) > 0) return;
+     n_prompt_.store(n_prompt, std::memory_order_release);
+     n_cached_.store(n_cached, std::memory_order_release);
++    t_prompt_ready_.store(now_ns() - t_start_ns_, std::memory_order_release);
+ }
+ 
+ void Sink::set_prompt_progress(int32_t processed, int32_t total, int32_t cached) {
+@@ -135,9 +138,33 @@ void Sink::set_prompt_progress(int32_t processed, int32_t total, int32_t cached)
+     notify();
+ }
+ 
++void Sink::mark_disk_wait(bool blocked) {
++    if (t_admitted_ns() >= 0 || blocked == (disk_blocked_since_ns_ >= 0)) return;
++    if (blocked) disk_blocked_since_ns_ = now_ns();
++    else {
++        cache_time_.disk_wait_ns += now_ns() - disk_blocked_since_ns_;
++        disk_blocked_since_ns_ = -1;
++    }
++}
++
++void Sink::record_disk_fetch(const CacheLoadProgress& p) {
++    if (t_admitted_ns() >= 0 || p.status == CacheLoadStatus::Loading || !p.job_id ||
++        p.job_id == cache_time_.last_fetch_id) return;
++    cache_time_.last_fetch_id = p.job_id;
++    cache_time_.disk_fetch_ms += p.elapsed_ms;
++    cache_time_.disk_read_ms += p.disk_read.wall_ms;
++    cache_time_.disk_verify_ms += p.verification.wall_ms;
++}
++
++void Sink::record_restore_submit(int64_t ns) {
++    if (t_admitted_ns() < 0) cache_time_.restore_submit_ns += ns;
++}
++
+ void Sink::mark_admitted() {
+-    if (t_admit_.load(std::memory_order_relaxed) < 0)
++    if (t_admit_.load(std::memory_order_relaxed) < 0) {
++        mark_disk_wait(false);
+         t_admit_.store(now_ns() - t_start_ns_, std::memory_order_release);
++    }
+     if (t_preempt_ >= 0) {
+         preempt_owed_ += now_ns() - t_start_ns_ - t_preempt_;
+         t_preempt_ = -1;
+diff --git a/core/server/sink.h b/core/server/sink.h
+index 83dd282..ac596be 100644
+--- a/core/server/sink.h
++++ b/core/server/sink.h
+@@ -24,8 +24,17 @@
+ #include <vector>
+ 
+ namespace rad {
++struct CacheLoadProgress;
+ namespace server {
+ 
++/* Scheduler writes these before first admission. Its release-store of t_admit_
++ * publishes them to the HTTP thread, after which re-admissions leave them alone. */
++struct AdmissionCacheTime {
++    int64_t disk_wait_ns = 0, restore_submit_ns = 0;
++    uint64_t last_fetch_id = 0;
++    double disk_fetch_ms = 0, disk_read_ms = 0, disk_verify_ms = 0;
++};
++
+ /* How long the consumer sleeps before re-testing. Also the connection-liveness poll interval. */
+ static constexpr int RAD_SINK_POLL_MS = 25;
+ 
+@@ -47,6 +56,7 @@ struct SinkToken {
+     int32_t token = 0;
+     float   logprob = 0.0f;   /* the token's logprob; 0 unless the request asked for logprobs */
+     int32_t n_alt = 0;        /* how many alternatives read() wrote for this token */
++    int64_t sampled_ns = -1;  /* producer steady-clock stamp shared by the decode step */
+ };
+ 
+ /* One of a token's most likely alternatives, with its logprob. */
+@@ -97,6 +107,12 @@ public:
+      * queue time is not counted as prefill. A preempted request keeps its first mark; a later
+      * call ends the preemption mark_preempted() opened. */
+     void mark_admitted();
++    void mark_disk_wait(bool blocked);
++    void record_disk_fetch(const CacheLoadProgress& progress);
++    void record_restore_submit(int64_t ns);
++    const AdmissionCacheTime* admission_cache_time() const {
++        return t_admitted_ns() < 0 ? nullptr : &cache_time_;
++    }
+     /* The scheduler took this request out of the running batch. Only a preemption after the
+      * first token is timed, from here to the re-admission, and it counts once a token follows,
+      * so preempted_ns() lies inside [t_first_token_ns, t_last_token_ns]. */
+@@ -139,6 +155,7 @@ public:
+     int64_t t_first_token_ns() const { return t_first_.load(std::memory_order_acquire); }
+     int64_t t_last_token_ns() const  { return t_last_.load(std::memory_order_acquire); }
+     int64_t t_admitted_ns() const    { return t_admit_.load(std::memory_order_acquire); }
++    int64_t t_prompt_ready_ns() const { return t_prompt_ready_.load(std::memory_order_acquire); }
+     /* Time spent preempted between the first token and the last: a duration, not a time. */
+     int64_t preempted_ns() const     { return n_preempt_.load(std::memory_order_acquire); }
+     int64_t age_ns() const;
+@@ -187,6 +204,9 @@ private:
+     std::atomic<int64_t>  t_first_{-1};
+     std::atomic<int64_t>  t_last_{-1};
+     std::atomic<int64_t>  t_admit_{-1};
++    AdmissionCacheTime    cache_time_;
++    int64_t               disk_blocked_since_ns_ = -1;
++    std::atomic<int64_t>  t_prompt_ready_{-1};
+     std::atomic<int64_t>  n_preempt_{0};
+     int64_t               t_preempt_ = -1;      /* producer only: the open preemption's start */
+     int64_t               preempt_owed_ = 0;    /* producer only: ended, no token after it yet */
+diff --git a/core/text/chat.cpp b/core/text/chat.cpp
+index f9543a3..ed67721 100644
+--- a/core/text/chat.cpp
++++ b/core/text/chat.cpp
+@@ -545,6 +545,7 @@ static bool split_inkling_media(std::string* prompt,
+ 
+ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOptions& opt,
+                         ChatPrompt* out) const {
++    const rad_vendor_log::ScopedMute mute(opt.quiet);
+     if (!ready()) {
+         RAD_ERR("chat: apply() before load()");
+         return RAD_E_STATE;
+@@ -597,7 +598,7 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
+         in.tool_choice = common_chat_tool_choice_parse_oaicompat(opt.tool_choice);
+     } catch (const std::exception& e) {
+         /* A malformed request: return a 400, never throw through the request loop. */
+-        RAD_WARN("chat: request did not parse: %s", e.what());
++        if (!opt.quiet) RAD_WARN("chat: request did not parse: %s", e.what());
+         out->error = e.what();
+         return RAD_E_INVAL;
+     }
+@@ -687,7 +688,7 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
+               out->prompt.size(), common_chat_format_name(p.format),
+               out->grammar.size(), out->grammar_lazy ? " (lazy)" : "",
+               out->additional_stops.size());
+-    if ((int)log_level() >= (int)Log::Trace) {
++    if (!opt.quiet && (int)log_level() >= (int)Log::Trace) {
+         /* The rendered prompt as raw bytes, control tokens included, for checking the template's
+          * output format. Trace only, because it is user content. */
+         RAD_TRACE("chat: prompt <<<%s>>>", out->prompt.c_str());
+diff --git a/core/text/chatparse.cpp b/core/text/chatparse.cpp
+index 38aef90..2490f3a 100644
+--- a/core/text/chatparse.cpp
++++ b/core/text/chatparse.cpp
+@@ -1511,6 +1511,10 @@ struct ReplyStream::Impl {
+     JsonScan    js;
+     std::string vheld;
+     size_t      vs_pos = 0;
++    bool        argument_previews = false;
++    std::string preview_field;
++    bool        argument_preview_started = false;
++    size_t      argument_preview_sent = 0;
+     /* The bytes after a value's suffix while they decide what it was (St::ValClose), and the
+      * argument names the open call has given, which a later tag cannot start again. */
+     std::string vtail;
+@@ -1573,7 +1577,7 @@ struct ReplyStream::Impl {
+ 
+     /* ------------------------------------------------------------ output channels */
+ 
+-    void event(ReplyEvent::Kind k, uint32_t call, std::string_view text) {
++    void event(ReplyEvent::Kind k, uint32_t call, std::string_view text, bool reset = false) {
+         if (!out) return;
+         if ((k == ReplyEvent::Reasoning || k == ReplyEvent::Content || k == ReplyEvent::CallArgs) &&
+             !out->empty() && out->back().kind == k && out->back().call == call) {
+@@ -1584,6 +1588,8 @@ struct ReplyStream::Impl {
+         e.kind = k;
+         e.call = call;
+         e.text.assign(text);
++        e.reset = reset;
++        if (k == ReplyEvent::CallArgumentPreview) e.field = preview_field;
+         out->push_back(std::move(e));
+     }
+ 
+@@ -2422,6 +2428,10 @@ struct ReplyStream::Impl {
+         key += ':';
+         args_out(key);
+         ++argc;
++        // The field name is resolved before name.clear(). Only typed, declared
++        // arguments can emit display fragments. The canonical parser is unchanged.
++        if (argument_previews && param && param->mode != Param::String) preview_field.assign(nm);
++        else preview_field.clear();
+         name.clear();
+         /* With typed tags the reply's own tag says JSON or string, for any name; else the
+          * declared schema does. */
+@@ -2431,6 +2441,7 @@ struct ReplyStream::Impl {
+                                   : (param->mode == Param::Mixed ? param->json_types : 0);
+             js.reset(val_mixed_types ? val_mixed_types : uint8_t(COMMON_SCHEMA_TYPE_ALL));
+             vheld.clear();
++            vs_pos = 0;
+             val_lead_done = !lead_newline();
+             st = St::ValJson;
+         } else {
+@@ -2614,6 +2625,37 @@ struct ReplyStream::Impl {
+         return -1;
+     }
+ 
++    /* The JSON parser owns vheld and the canonical value. Send only newly validated bytes for
++     * display, with the partial delimiter and incomplete UTF-8 sequence held back. */
++    void publish_argument_preview() {
++        if (preview_field.empty() || !out || (st != St::ValJson && st != St::ValJsonEnd)) return;
++        const size_t size = vheld.size() - vs_pos;
++        if (!argument_preview_started) {
++            while (argument_preview_sent < size && is_blank((unsigned char)vheld[argument_preview_sent]))
++                ++argument_preview_sent;
++            if (argument_preview_sent == size) return;
++            if (vheld[argument_preview_sent] != '[' && vheld[argument_preview_sent] != '{') {
++                preview_field.clear();
++                return;
++            }
++        }
++        const size_t end = size - (vs_pos ? 0 : utf8_tail(vheld, argument_preview_sent));
++        if (end <= argument_preview_sent) return;
++        event(ReplyEvent::CallArgumentPreview, (uint32_t)msg.calls.size() - 1,
++              std::string_view(vheld).substr(argument_preview_sent, end - argument_preview_sent),
++              !argument_preview_started);
++        argument_preview_sent = end;
++        argument_preview_started = true;
++    }
++
++    void clear_argument_preview() {
++        if (argument_preview_started)
++            event(ReplyEvent::CallArgumentPreview, (uint32_t)msg.calls.size() - 1, {});
++        preview_field.clear();
++        argument_preview_started = false;
++        argument_preview_sent = 0;
++    }
++
+     /* A JSON-typed value that parsed and then met its suffix: the JSON text and the whitespace
+      * after it. A client's JSON parser is slightly stricter than JsonScan's reading of the
+      * grammar's JSON (a number past a double's range such as `1e400`, an unpaired UTF-16
+@@ -2689,7 +2731,12 @@ struct ReplyStream::Impl {
+         case St::Think: {
+             const Dfa& d = P.breaks ? F.think_breaks : F.think;
+             p = scan(d, p, e, &hit, [this](const char* q, size_t n) { think_out(q, n); });
+-            if (hit == 0) { flush_think_hold(true); think_handoff = false; trail = 0; st = St::ThinkCloseWs; }
++            if (hit == 0) {
++                const size_t begin = here(p) - d.pattern(hit).size();
++                if (begin >= P.tail.size() && msg.reasoning_close_at == std::string::npos)
++                    msg.reasoning_close_at = fr_raw(begin - P.tail.size());
++                flush_think_hold(true); think_handoff = false; trail = 0; st = St::ThinkCloseWs;
++            }
+             else if (hit > 0 && P.defer && !held_off &&
+                      (F.section_open_core.empty() || section_active ||
+                       d.pattern(hit) == F.section_open_core)) {
+@@ -3083,6 +3130,7 @@ struct ReplyStream::Impl {
+                 const JsonScan::Res r = js.push(c);
+                 if (r == JsonScan::More) { vheld.push_back((char)c); continue; }
+                 if (r == JsonScan::Fail) {
++                clear_argument_preview();
+                     /* Not JSON (or not an allowed non-string type in a mixed union): the argument
+                      * is its text, read again from its first byte. */
+                     vheld.push_back((char)c);
+@@ -3123,6 +3171,7 @@ struct ReplyStream::Impl {
+             if (vs_pos < vs.size() && c == vs[vs_pos]) {
+                 if (++vs_pos == vs.size()) {
+                     json_value_done(std::string_view(vheld).substr(0, vheld.size() - vs.size()));
++                    clear_argument_preview();
+                     vheld.clear();
+                     st = St::Body;
+                 }
+@@ -3130,6 +3179,7 @@ struct ReplyStream::Impl {
+             }
+             /* JSON followed by something else: the grammar reads the argument as text, all of
+              * it, from its first byte. */
++            clear_argument_preview();
+             start_text_value(ValueOut::String);
+             read_again(vheld);
+             vheld.clear();
+@@ -3170,6 +3220,8 @@ struct ReplyStream::Impl {
+             if (c == F.f.call_close[lpos]) {
+                 lhold.push_back(c);
+                 if (++lpos == F.f.call_close.size()) {
++                    if (!msg.calls.empty() && here(p + 1) >= P.tail.size())
++                        msg.calls.back().wrapped_end = fr_raw(here(p + 1) - P.tail.size());
+                     lhold.clear();
+                     if (loose) after_loose_call();
+                     else st = St::AfterCall;
+@@ -4476,9 +4528,12 @@ void ReplyStream::feed(std::string_view bytes, std::vector<ReplyEvent>* out) {
+         else m.feed(bytes);
+     }
+     if (m.cur >= 0) m.publish(m.cur, false);
++    m.publish_argument_preview();
+     m.out = nullptr;
+ }
+ 
++void ReplyStream::enable_argument_preview() { impl_->argument_previews = true; }
++
+ void ReplyStream::finish(std::vector<ReplyEvent>* out) {
+     Impl& m = *impl_;
+     if (m.finished) return;
+@@ -4488,6 +4543,7 @@ void ReplyStream::finish(std::vector<ReplyEvent>* out) {
+     } else {
+         m.feed_tail();
+         if (m.fr_on) m.frame_finish();
++        m.clear_argument_preview();
+         m.finish_all();
+     }
+     m.finished = true;
+diff --git a/core/text/chatparse.h b/core/text/chatparse.h
+index 6e21e63..8f0ee95 100644
+--- a/core/text/chatparse.h
++++ b/core/text/chatparse.h
+@@ -70,10 +70,13 @@ struct ReplyEvent {
+         CallBegin,   /* text: the function name; `call` is the new call's index */
+         CallArgs,    /* text: an arguments delta for call `call` */
+         CallEnd,     /* call `call` closed */
++        CallArgumentPreview, /* provisional JSON field bytes, or empty to clear */
+     };
+     Kind        kind = Content;
+     uint32_t    call = 0;
+     std::string text;
++    bool        reset = false; /* the first preview delta for this field */
++    std::string field = {};   /* only for CallArgumentPreview */
+ };
+ 
+ struct ReplyCall {
+@@ -84,6 +87,7 @@ struct ReplyCall {
+      * bytes of the message's content plus the untrimmed whitespace held after them. Used to read
+      * the call back as text (ReplyStream::content_with_open_call). */
+     size_t      at = 0;
++    size_t      wrapped_end = std::string::npos;  /* byte after a verified outer close */
+     size_t      content_at = 0;
+     std::string content_held;
+ };
+@@ -93,6 +97,7 @@ struct ReplyMessage {
+     std::string            content;
+     std::string            reasoning;
+     std::vector<ReplyCall> calls;
++    size_t                 reasoning_close_at = std::string::npos;
+ };
+ 
+ /* What held bytes are waiting on, by kind. See the header comment for the bound on each. */
+@@ -189,6 +194,7 @@ public:
+ 
+     /* Append bytes. The increments they complete are appended to *out (which may be null). */
+     void feed(std::string_view bytes, std::vector<ReplyEvent>* out);
++    void enable_argument_preview();
+     /* The reply is complete. Whatever was held is resolved and emitted. Idempotent. */
+     void finish(std::vector<ReplyEvent>* out);
+ 
