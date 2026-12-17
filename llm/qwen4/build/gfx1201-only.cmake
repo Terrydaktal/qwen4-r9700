@@ -1,0 +1,1 @@
+../../../runtime/radiance/qwen4-native/gfx1201-only.cmake
