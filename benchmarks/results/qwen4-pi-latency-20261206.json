@@ -1,0 +1,355 @@
+{
+  "date_utc": "2026-12-06",
+  "hardware": "Radeon Pro R9700",
+  "model": "qwen4-35b-a3b-uncensored",
+  "drafter": "DFlash2",
+  "prior_radiance_sha256": "93750e76aee77e7101cd1d4c5308ea9b887f7f6bf9bee9fe038223eda229e95e",
+  "candidate_radiance_sha256": "21743e90e55645f4873cbcad8473fb534b247c39db78de709d5dd65e644c43f9",
+  "native_patch_sha256": "10cd4116ba8331f6f855e391d5511a60c74483655d1050ead52d0b83005b85f3",
+  "method": {
+    "disk": "After a worker restart, compared two previously persisted synthetic 14k-token chats of comparable size. One sent the prefetch hint before submitting its prompt. Each real request matched and reused its own verified checkpoint.",
+    "image": "Greedy PNG swatch prompts used changed leading text to isolate encoder reuse from prompt KV reuse. The third request changed the image. Compared generated text digests with the previous binary.",
+    "checkpoint": "Used fresh isolated stores. Compared a cold 14.8k-token prompt with a continuation after a similar prompt. The candidate changed both checkpoint interval to 1024 and checkpoint-draft-window to true.",
+    "decode": "Used the same candidate binary with an adaptive baseline and an isolated draft-depth0 arm. Two seeds in four synthetic scenarios, temperature 0.7, 280 token cap, one request at a time and tools inert."
+  },
+  "snapshot_prefetch": {
+    "snapshot-reuse": {
+      "prompt_tokens": 14827,
+      "cached": 14336,
+      "ttft_ms": 94.53,
+      "request_disk_wait_ms": 0.0
+    },
+    "snapshot-control": {
+      "prompt_tokens": 14827,
+      "cached": 14336,
+      "ttft_ms": 184.77,
+      "request_disk_wait_ms": 82.933297
+    }
+  },
+  "image_encoder": {
+    "image-a": {
+      "prior_ttft_ms": 78.33,
+      "candidate_ttft_ms": 60.26,
+      "same_output_text": true,
+      "candidate_server_timing": {
+        "gpu_image_encode_ms": 12.910598,
+        "gpu_image_encoded_items": 1,
+        "gpu_image_cache_hit_items": 0,
+        "sink_to_admit_ms": 13.980374999999999
+      }
+    },
+    "image-a-repeat": {
+      "prior_ttft_ms": 55.82,
+      "candidate_ttft_ms": 45.51,
+      "same_output_text": true,
+      "candidate_server_timing": {
+        "gpu_image_encode_ms": 0.0,
+        "gpu_image_encoded_items": 0,
+        "gpu_image_cache_hit_items": 1,
+        "sink_to_admit_ms": 0.233504
+      }
+    },
+    "image-b": {
+      "prior_ttft_ms": 62.94,
+      "candidate_ttft_ms": 55.19,
+      "same_output_text": true,
+      "candidate_server_timing": {
+        "gpu_image_encode_ms": 9.216370999999999,
+        "gpu_image_encoded_items": 1,
+        "gpu_image_cache_hit_items": 0,
+        "sink_to_admit_ms": 10.189767
+      }
+    }
+  },
+  "checkpoint_comparison": {
+    "adaptive": {
+      "cold": {
+        "prompt_tokens": 14828,
+        "ttft_ms": 1468.23,
+        "hash": "5f9a2b795615ba6a3d5455fd5624d773fbca5bcd16249c421fd37411dc9837da"
+      },
+      "warm": {
+        "cached": 12288,
+        "ttft_ms": 309.74,
+        "hash": "5f9a2b795615ba6a3d5455fd5624d773fbca5bcd16249c421fd37411dc9837da"
+      },
+      "cold_equals_warm": true
+    },
+    "checkpoints": {
+      "cold": {
+        "prompt_tokens": 14828,
+        "ttft_ms": 1629.29,
+        "hash": "85a39ab345d672ff8ca9b9c6876f3adcacf45ee7c1e2dbd2408fd338bd55e07e"
+      },
+      "warm": {
+        "cached": 14336,
+        "ttft_ms": 72.79,
+        "hash": "85a39ab345d672ff8ca9b9c6876f3adcacf45ee7c1e2dbd2408fd338bd55e07e"
+      },
+      "cold_equals_warm": true
+    }
+  },
+  "decode_comparison": {
+    "adaptive": [
+      {
+        "case": "code-tool",
+        "seed": 42,
+        "prompt_tokens": 460,
+        "cached_tokens": 0,
+        "completion_tokens": 271,
+        "server_decode_tps": 423.3270116499594,
+        "tokens_per_decode_step": 5.891304347826087,
+        "finish": "tool_calls",
+        "token_sha256": "b2592e3fc79cb4fa21f1255f8543280faf4a3aa2f9c5fce1490c1332c014d12d",
+        "draft_policy_counters": {
+          "draft_probe_cycles_total": 0,
+          "draft_zero_cycles_total": 0,
+          "draft_zero_moves_total": 0
+        }
+      },
+      {
+        "case": "reasoning",
+        "seed": 42,
+        "prompt_tokens": 135,
+        "cached_tokens": 0,
+        "completion_tokens": 280,
+        "server_decode_tps": 352.3459333687219,
+        "tokens_per_decode_step": 4.666666666666667,
+        "finish": "length",
+        "token_sha256": "51757ebf921afd9d42cc1955ea8bfa79495d444d8bb4dff4d693479b6d07db49",
+        "draft_policy_counters": {
+          "draft_probe_cycles_total": 0,
+          "draft_zero_cycles_total": 0,
+          "draft_zero_moves_total": 0
+        }
+      },
+      {
+        "case": "prose",
+        "seed": 42,
+        "prompt_tokens": 77,
+        "cached_tokens": 0,
+        "completion_tokens": 280,
+        "server_decode_tps": 211.95435540013727,
+        "tokens_per_decode_step": 2.5,
+        "finish": "length",
+        "token_sha256": "6821d5106d7c4d414c2af37b9761526ecd5a1db1784179464b3574c990ce9ffd",
+        "draft_policy_counters": {
+          "draft_probe_cycles_total": 0,
+          "draft_zero_cycles_total": 0,
+          "draft_zero_moves_total": 0
+        }
+      },
+      {
+        "case": "long-reasoning",
+        "seed": 42,
+        "prompt_tokens": 34358,
+        "cached_tokens": 0,
+        "completion_tokens": 280,
+        "server_decode_tps": 304.83682725449967,
+        "tokens_per_decode_step": 4.3076923076923075,
+        "finish": "length",
+        "token_sha256": "0c14bad8e6128b88891468aa33a3569c255af9bb3eb15cef2a894a9742806cec",
+        "draft_policy_counters": {
+          "draft_probe_cycles_total": 0,
+          "draft_zero_cycles_total": 0,
+          "draft_zero_moves_total": 0
+        }
+      },
+      {
+        "case": "code-tool",
+        "seed": 43,
+        "prompt_tokens": 460,
+        "cached_tokens": 0,
+        "completion_tokens": 271,
+        "server_decode_tps": 376.09865678440235,
+        "tokens_per_decode_step": 5.211538461538462,
+        "finish": "tool_calls",
+        "token_sha256": "b2592e3fc79cb4fa21f1255f8543280faf4a3aa2f9c5fce1490c1332c014d12d",
+        "draft_policy_counters": {
+          "draft_probe_cycles_total": 0,
+          "draft_zero_cycles_total": 0,
+          "draft_zero_moves_total": 0
+        }
+      },
+      {
+        "case": "reasoning",
+        "seed": 43,
+        "prompt_tokens": 135,
+        "cached_tokens": 0,
+        "completion_tokens": 280,
+        "server_decode_tps": 299.5369303993251,
+        "tokens_per_decode_step": 3.943661971830986,
+        "finish": "length",
+        "token_sha256": "0bc832f006ffb178c4f10b8147c5cf8a3c7f0ea8f7e53d3aeb310d9b6989d866",
+        "draft_policy_counters": {
+          "draft_probe_cycles_total": 0,
+          "draft_zero_cycles_total": 0,
+          "draft_zero_moves_total": 0
+        }
+      },
+      {
+        "case": "prose",
+        "seed": 43,
+        "prompt_tokens": 77,
+        "cached_tokens": 0,
+        "completion_tokens": 280,
+        "server_decode_tps": 197.9217377609163,
+        "tokens_per_decode_step": 2.3140495867768593,
+        "finish": "length",
+        "token_sha256": "510948cb2645dd166e395e598483d47c6f744bc323e572cb628bce3d319a1ee1",
+        "draft_policy_counters": {
+          "draft_probe_cycles_total": 0,
+          "draft_zero_cycles_total": 0,
+          "draft_zero_moves_total": 0
+        }
+      },
+      {
+        "case": "long-reasoning",
+        "seed": 43,
+        "prompt_tokens": 34358,
+        "cached_tokens": 30720,
+        "completion_tokens": 280,
+        "server_decode_tps": 282.92241141468094,
+        "tokens_per_decode_step": 3.943661971830986,
+        "finish": "length",
+        "token_sha256": "eacade332bb382eb60d29f4ddb9a474b21a523a00e161e27ffceed58b7391457",
+        "draft_policy_counters": {
+          "draft_probe_cycles_total": 0,
+          "draft_zero_cycles_total": 0,
+          "draft_zero_moves_total": 0
+        }
+      }
+    ],
+    "depth0": [
+      {
+        "case": "code-tool",
+        "seed": 42,
+        "prompt_tokens": 460,
+        "cached_tokens": 0,
+        "completion_tokens": 271,
+        "server_decode_tps": 383.4584849040575,
+        "tokens_per_decode_step": 4.839285714285714,
+        "finish": "tool_calls",
+        "token_sha256": "b2592e3fc79cb4fa21f1255f8543280faf4a3aa2f9c5fce1490c1332c014d12d",
+        "draft_policy_counters": {
+          "draft_probe_cycles_total": 6.0,
+          "draft_zero_cycles_total": 0.0,
+          "draft_zero_moves_total": 0.0
+        }
+      },
+      {
+        "case": "reasoning",
+        "seed": 42,
+        "prompt_tokens": 135,
+        "cached_tokens": 0,
+        "completion_tokens": 280,
+        "server_decode_tps": 290.8953978778889,
+        "tokens_per_decode_step": 3.6842105263157894,
+        "finish": "length",
+        "token_sha256": "e092d37c13ba878ce44fca6050d1c9a3433a65f67ec84a5543bca932288ecfea",
+        "draft_policy_counters": {
+          "draft_probe_cycles_total": 0.0,
+          "draft_zero_cycles_total": 0.0,
+          "draft_zero_moves_total": 0.0
+        }
+      },
+      {
+        "case": "prose",
+        "seed": 42,
+        "prompt_tokens": 77,
+        "cached_tokens": 0,
+        "completion_tokens": 280,
+        "server_decode_tps": 213.5466622545324,
+        "tokens_per_decode_step": 2.5454545454545454,
+        "finish": "length",
+        "token_sha256": "c89140d0032b7f20f80cf234732455399cdeb676256fcbe8c37979c33256c434",
+        "draft_policy_counters": {
+          "draft_probe_cycles_total": 0.0,
+          "draft_zero_cycles_total": 0.0,
+          "draft_zero_moves_total": 0.0
+        }
+      },
+      {
+        "case": "long-reasoning",
+        "seed": 42,
+        "prompt_tokens": 34358,
+        "cached_tokens": 0,
+        "completion_tokens": 280,
+        "server_decode_tps": 262.52527296222866,
+        "tokens_per_decode_step": 3.5,
+        "finish": "length",
+        "token_sha256": "6c80ae6cc41ea2c2e662150df816989e83bd44c224aa957ed6eac6b17db6a53a",
+        "draft_policy_counters": {
+          "draft_probe_cycles_total": 4.0,
+          "draft_zero_cycles_total": 0.0,
+          "draft_zero_moves_total": 0.0
+        }
+      },
+      {
+        "case": "code-tool",
+        "seed": 43,
+        "prompt_tokens": 460,
+        "cached_tokens": 0,
+        "completion_tokens": 271,
+        "server_decode_tps": 387.38899323562146,
+        "tokens_per_decode_step": 5.42,
+        "finish": "tool_calls",
+        "token_sha256": "b2592e3fc79cb4fa21f1255f8543280faf4a3aa2f9c5fce1490c1332c014d12d",
+        "draft_policy_counters": {
+          "draft_probe_cycles_total": 0.0,
+          "draft_zero_cycles_total": 0.0,
+          "draft_zero_moves_total": 0.0
+        }
+      },
+      {
+        "case": "reasoning",
+        "seed": 43,
+        "prompt_tokens": 135,
+        "cached_tokens": 0,
+        "completion_tokens": 280,
+        "server_decode_tps": 358.2499724596939,
+        "tokens_per_decode_step": 4.516129032258065,
+        "finish": "length",
+        "token_sha256": "3cf7f97b2ef9c4eabd56e328edb620e66de7bbb4719af7bea9e6266fe6a523d6",
+        "draft_policy_counters": {
+          "draft_probe_cycles_total": 0.0,
+          "draft_zero_cycles_total": 0.0,
+          "draft_zero_moves_total": 0.0
+        }
+      },
+      {
+        "case": "prose",
+        "seed": 43,
+        "prompt_tokens": 77,
+        "cached_tokens": 0,
+        "completion_tokens": 280,
+        "server_decode_tps": 210.18983647657885,
+        "tokens_per_decode_step": 2.5225225225225225,
+        "finish": "length",
+        "token_sha256": "79820bb4b845299251a8f722ecad2398e5e480fb39fe7da841be6ad958c460f7",
+        "draft_policy_counters": {
+          "draft_probe_cycles_total": 4.0,
+          "draft_zero_cycles_total": 0.0,
+          "draft_zero_moves_total": 0.0
+        }
+      },
+      {
+        "case": "long-reasoning",
+        "seed": 43,
+        "prompt_tokens": 34358,
+        "cached_tokens": 30720,
+        "completion_tokens": 280,
+        "server_decode_tps": 253.25728284002915,
+        "tokens_per_decode_step": 3.3734939759036147,
+        "finish": "length",
+        "token_sha256": "14078ed6d58c332556057496e547b3017e73e55ee5affc2964a21f814cb7f046",
+        "draft_policy_counters": {
+          "draft_probe_cycles_total": 0.0,
+          "draft_zero_cycles_total": 0.0,
+          "draft_zero_moves_total": 0.0
+        }
+      }
+    ]
+  },
+  "production_decision": "Promoted tool grammar warmup, Windows SSH improvements, encoder caching and idle snapshot prefetch. Kept the existing draft policy and checkpoint configuration."
+}

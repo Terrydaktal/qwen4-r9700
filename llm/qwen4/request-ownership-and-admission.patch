@@ -1,0 +1,489 @@
+--- a/core/fleet/fleet.cpp
++++ b/core/fleet/fleet.cpp
+@@ -2701,6 +2701,7 @@
+         j["priority"] = m.entry.priority;
+         j["pinned"] = m.entry.pin;
+         j["tp"] = m.entry.cfg.tp;
++        if (m.entry.cfg.max_ctx > 0) j["configured_max_model_len"] = m.entry.cfg.max_ctx;
+         if (m.resident || m.parked) {
+             j["cards"] = m.cards;
+             const int64_t out = m.most_out();
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -875,6 +875,7 @@
+     /* The client's conversation id (OpenRouter's `session_id`), "" when absent. A label for the
+      * prefix cache's session on /sessions and the dashboard; it does not affect serving. */
+     std::string          session_label;
++    std::string request_nonce, answer_owner;
+     bool                 chat_scheduling = false;
+     bool                 chat_tool_candidate = false;
+     /* Initial state inherited from decoding the previous answer. Its descendants can
+--- a/core/sched/chat_scheduling.h
++++ b/core/sched/chat_scheduling.h
+@@ -57,40 +57,65 @@
+ 
+     std::atomic<bool> enabled{false};
+ 
++    static constexpr std::string_view owner_conflict = "this chat has an active answer in another client";
++
+     const char* update(const Update& value, int64_t now) {
+         if (!chat_hex_id(value.chat_id, 64) || !chat_hex_id(value.client, 32) ||
+             !chat_hex_id(value.answer, 32) || value.sequence == 0 || value.sequence >= (1ULL << 53) ||
+             value.priority < 0 || value.priority > max_priority)
+             return "invalid answer priority update";
+         std::lock_guard<std::mutex> lk(mu_);
+-        const auto old = chats_.find(value.chat_id);
+-        if (old != chats_.end()) {
++        std::erase_if(owners_, [now](const auto& item) {
++            return item.second.expires + 3'600'000'000LL <= now;
++        });
++        std::erase_if(chats_, [now](const auto& item) { return item.second.expires <= now; });
++        const auto owner = std::make_pair(value.chat_id, value.client);
++        const auto old = owners_.find(owner);
++        if (old == owners_.end() && value.sequence != 1)
++            return "stale priority update";
++        if (old != owners_.end()) {
+             const Row& row = old->second;
+-            if (row.value.client == value.client && value.sequence <= row.value.sequence)
+-                return row.value == value ? nullptr : "stale priority update";
+-            if (row.value.client != value.client && row.value.active && row.expires > now)
+-                return "this chat has an active answer in another client";
++            if (value.sequence <= row.value.sequence)
++                return row.value == value && (!row.value.active || row.expires > now)
++                    ? nullptr : "stale priority update";
++            if (value.answer == row.value.answer && value.active && (!row.value.active || row.expires <= now))
++                return "expired answer lease";
++            if (value.answer != row.value.answer && row.value.active && row.expires > now)
++                return "stale priority update";
+         }
+-        std::erase_if(chats_, [now](const auto& row) {
+-            return row.second.expires + 3'600'000'000LL <= now;
+-        });
+-        if (chats_.size() >= max_chats && !chats_.contains(value.chat_id))
++        const auto held = chats_.find(value.chat_id);
++        if (value.active && value.priority > 0 && held != chats_.end() &&
++            (held->second.value.client != value.client || held->second.value.answer != value.answer))
++            return owner_conflict.data();
++        if (owners_.size() >= max_chats && old == owners_.end())
+             return "priority registry is full";
+-        chats_.insert_or_assign(value.chat_id, Row{value, now + lease_us});
++        const Row row{value, now + lease_us};
++        owners_.insert_or_assign(owner, row);
++        if (value.active && value.priority > 0) chats_.insert_or_assign(value.chat_id, row);
++        else if (held != chats_.end() && held->second.value.client == value.client &&
++                 held->second.value.answer == value.answer) chats_.erase(held);
+         return nullptr;
+     }
+ 
+-    int level(std::string_view chat, int64_t now) const {
+-        if (chat.empty()) return 0;
++    int level(std::string_view chat, std::string_view answer, int64_t now) const {
++        if (chat.empty() || answer.empty()) return 0;
+         std::lock_guard<std::mutex> lk(mu_);
+         const auto found = chats_.find(chat);
+-        return found != chats_.end() && found->second.value.active && found->second.expires > now
++        return found != chats_.end() && found->second.value.answer == answer && found->second.expires > now
+             ? found->second.value.priority : 0;
++    }
++
++    bool has_active_answers(int64_t now) const {
++        std::lock_guard<std::mutex> lk(mu_);
++        return std::any_of(owners_.begin(), owners_.end(), [now](const auto& item) {
++            return item.second.value.active && item.second.expires > now;
++        });
+     }
+ 
+ private:
+     struct Row { Update value; int64_t expires; };
+     mutable std::mutex mu_;
++    std::map<std::pair<std::string, std::string>, Row> owners_;
+     std::map<std::string, Row, std::less<>> chats_;
+ };
+ 
+--- a/core/sched/scheduler.cpp
++++ b/core/sched/scheduler.cpp
+@@ -67,6 +67,7 @@
+         chat_candidates_.reserve(waiting_.capacity());
+     }
+     active_chat_.clear();
++    active_answer_.clear();
+     chat_last_served_.clear();
+     chat_handover_.select(0);
+ }
+@@ -79,6 +80,7 @@
+ void Scheduler::select_chat(const Request& request, int64_t now) {
+     chat_handover_.select(request.id);
+     active_chat_ = request_chat_id(request);
++    active_answer_ = request.answer_owner;
+     if (active_chat_.empty()) return;
+     if (chat_last_served_.size() >= ChatAnswerPriorities::max_chats &&
+         !chat_last_served_.contains(active_chat_)) {
+@@ -94,7 +96,7 @@
+  * A returned chat restricts admissions to that chat; the empty chat waits for the parser. */
+ std::optional<std::string_view> Scheduler::prepare_chat_admission(int64_t now) {
+     using Policy = ChatAnswerPriorities;
+-    const int active_level = chat_priorities_->level(active_chat_, now);
++    const int active_level = chat_priorities_->level(active_chat_, active_answer_, now);
+     auto& order = chat_candidates_;
+     order.clear();
+     bool same_or_higher = false;
+@@ -105,8 +107,8 @@
+         const auto& s = *reqs_[(size_t)slot];
+         const auto chat = request_chat_id(*s.req);
+         const auto last = chat.empty() ? chat_last_served_.end() : chat_last_served_.find(chat);
+-        const int level = chat_priorities_->level(chat, now);
+-        const bool active = !chat.empty() && chat == active_chat_;
++        const int level = chat_priorities_->level(chat, s.req->answer_owner, now);
++        const bool active = !chat.empty() && chat == active_chat_ && s.req->answer_owner == active_answer_;
+         const bool overdue = now - s.arrived_us >= Policy::max_tool_deferral_us;
+         managed |= !chat.empty();
+         same_or_higher |= !active && level >= active_level;
+@@ -1369,7 +1371,8 @@
+         o.waiting_for_slot = r.state == ReqState::Waiting && slots_full;
+         if ((r.state == ReqState::Waiting || r.state == ReqState::Preempted) &&
+             (chat_wait_ == ChatWait::Parser ||
+-             (chat_wait_ != ChatWait::None && request_chat_id(r) != active_chat_))) {
++             (chat_wait_ != ChatWait::None &&
++              (request_chat_id(r) != active_chat_ || r.answer_owner != active_answer_)))) {
+             o.scheduler_phase = chat_wait_ == ChatWait::Priority ? "priority_wait" :
+                 chat_wait_ == ChatWait::Tool ? "tool_grace" : "response_outcome";
+             o.blocking_session_id = "coherence-" + active_chat_;
+@@ -3016,7 +3019,8 @@
+             if (cfg_.prefill_span > 1 && span_now_ && !plan_.e.empty()) break;
+             int32_t slot = waiting_[at];
+             SchedReq& s = *reqs_[(size_t)slot];
+-            if (held_chat && request_chat_id(*s.req) != *held_chat) { ++at; continue; }
++            if (held_chat && (held_chat->empty() || request_chat_id(*s.req) != *held_chat ||
++                              s.req->answer_owner != active_answer_)) { ++at; continue; }
+             /* Generation reserves one position after the prompt. An embedding consumes just
+              * the prompt, so its exact context boundary fits without a generation slot.
+              * close_request removes a refused input from waiting_, so `at` names the next one. */
+--- a/core/sched/scheduler.h
++++ b/core/sched/scheduler.h
+@@ -854,7 +854,7 @@
+     ChatToolHandover chat_handover_;
+     enum class ChatWait { None, Priority, Parser, Tool };
+     ChatWait chat_wait_ = ChatWait::None;
+-    std::string active_chat_;
++    std::string active_chat_, active_answer_;
+     std::map<std::string, int64_t, std::less<>> chat_last_served_;
+     struct ChatCandidate {
+         int32_t slot;
+--- a/core/server/adapters.h
++++ b/core/server/adapters.h
+@@ -156,8 +156,8 @@
+         {
+             std::lock_guard<std::mutex> lk(labels_mu_);
+             for (size_t i = 0; i < n; ++i)
+-                if (!ps[i]->session_label.empty())
+-                    labels_[(*ids)[i]] = {ps[i]->session_label, std::move(disk_probes[i])};
++                if (!ps[i]->session_label.empty() || !ps[i]->request_nonce.empty())
++                    labels_[(*ids)[i]] = {ps[i]->session_label, ps[i]->request_nonce, std::move(disk_probes[i])};
+         }
+         s_->add_all(ps.data(), n, rc.data());
+         for (size_t i = 0; i < n; ++i) {
+@@ -326,6 +326,7 @@
+                 auto it = labels_.find(o.id);
+                 if (it != labels_.end()) {
+                     o.session_id = it->second.label;
++                    o.request_nonce = it->second.request_nonce;
+                     probe = it->second.disk_probe;
+                 }
+             }
+@@ -350,7 +351,7 @@
+     std::function<std::vector<std::string>()> lora_names_;
+     mutable std::mutex                        labels_mu_;
+     struct RequestLabel {
+-        std::string label;
++        std::string label, request_nonce;
+         std::shared_ptr<DiskPrefixProbe> disk_probe;
+     };
+     std::unordered_map<uint64_t, RequestLabel> labels_;
+--- a/core/server/dashboard.cpp
++++ b/core/server/dashboard.cpp
+@@ -11,6 +11,7 @@
+  * snapshot (liveview.h, spec §16) in a browser, viewable from another machine.
+  */
+ #include "server.h"
++#include "front.h"
+ #include "oai.h"
+ #include "dashboard_page.h"
+ 
+@@ -491,7 +492,7 @@
+     return HttpResponse::json_body(200, json_dump(o));
+ }
+ 
+-HttpResponse Server::handle_stats(const HttpRequest&) {
++HttpResponse Server::handle_stats(const HttpRequest& req) {
+     json o;
+     o["model"]     = opt_.model_id;
+     o["version"]   = opt_.version;
+@@ -511,6 +512,7 @@
+     o["uptime_s"]  = unix_now() - started_at_;
+     /* The process's start, unix seconds: with a request id, a key unique across restarts. */
+     o["started_at"] = started_at_;
++    o["worker_boot"] = cache_preview_instance_;
+     /* Seconds this process took to come up, the cost of a restart; 0 before the server listens. */
+     o["startup_s"] = startup_s_;
+     o["in_flight"] = in_flight_.load(std::memory_order_relaxed);
+@@ -679,6 +681,8 @@
+             j["slot"]      = q.slot;
+             if (!q.lora.empty()) j["lora"] = q.lora;
+             if (!q.session_id.empty()) j["session_id"] = q.session_id;
++            if (!q.request_nonce.empty() && (!deps_.front || deps_.front->caller_is_operator(req)))
++                j["request_nonce"] = q.request_nonce;
+             j["age_s"]     = q.age_s;
+             if (q.phase_elapsed_ms >= 0) j["phase_elapsed_ms"] = q.phase_elapsed_ms;
+             if (q.waiting_for_slot) j["waiting_for_slot"] = true;
+--- a/core/server/front.cpp
++++ b/core/server/front.cpp
+@@ -257,6 +257,8 @@
+                 [this](const HttpRequest& q) { return handle_chat_scheduling(q); });
+     router_.post_guarded("/v1/chat/scheduling",
+                          [this](const HttpRequest& q) { return handle_chat_scheduling(q); });
++    router_.post_guarded("/v1/chat/admission",
++                         [this](const HttpRequest& q) { return handle_chat_admission(q); });
+     for (const std::string& path : model_router.socket_routes())
+         router_.socket(path, [this](const HttpRequest& q, WsConn& c) { forward_socket(q, c); });
+ }
+@@ -321,15 +323,21 @@
+     const auto model = q.query.find("model");
+     if (model == q.query.end() || model->second.empty())
+         return refuse(q.path, 400, "invalid_request_error", "expected a model query parameter");
+-    const auto priorities = chat_priorities(model->second);
+-    if (!priorities || !priorities->enabled)
++    // Answer control and admission fencing share the same lock as incoming requests.
++    std::lock_guard<std::mutex> lk(mu_);
++    Entry* entry = resolve(model->second);
++    if (!entry || !entry->members.empty() || !entry->chat_priorities->enabled)
+         return refuse(q.path, 404, "not_found_error", "model does not offer answer scheduling");
++    const auto& priorities = entry->chat_priorities;
++    if (!entry->handoff_token.empty())
++        return refuse(q.path, 503, "service_unavailable", "model admission is closed for handoff");
+ 
+     using Policy = ChatAnswerPriorities;
+     if (q.method == "GET") {
+         return HttpResponse::json_body(200, json{
+             {"schema", "urn:qwen-r9700:chat-scheduling:v1"},
+             {"max_priority", Policy::max_priority},
++            {"request_ownership", true},
+             {"tool_grace_seconds", Policy::tool_grace_us / 1'000'000}
+         }.dump());
+     }
+@@ -351,8 +359,35 @@
+         row["answer"].get<std::string>(), row["sequence"].get<uint64_t>(), row["priority"].get<int>(),
+         row["active"].get<bool>()};
+     const char* error = priorities->update(value, rad_mono_ns() / 1000);
+-    if (error) return refuse(q.path, 400, "invalid_request_error", error);
++    if (error)
++        return refuse(q.path, Policy::owner_conflict == error ? 409 : 400, "invalid_request_error", error);
+     return HttpResponse::json_body(200, json{{"applied", true}, {"priority", value.priority}}.dump());
++}
++
++HttpResponse Front::handle_chat_admission(const HttpRequest& q) {
++    if (!operator_rule_ || !caller_is_operator(q))
++        return refuse(q.path, 403, "permission_error", "admission control requires operator access");
++    const auto model = q.query.find("model");
++    const json body = q.body.size() <= 1024 ? json::parse(q.body, nullptr, false) : json{};
++    if (model == q.query.end() || !body.is_object() || !body.contains("token") ||
++        !body["token"].is_string() || !chat_hex_id(body["token"].get_ref<const std::string&>(), 32) ||
++        !body.contains("admit") || !body["admit"].is_boolean())
++        return refuse(q.path, 400, "invalid_request_error", "expected a model, handoff token and admission state");
++
++    const auto& token = body["token"].get_ref<const std::string&>();
++    const bool admit = body["admit"].get<bool>();
++    std::lock_guard<std::mutex> lk(mu_);
++    Entry* entry = resolve(model->second);
++    if (!entry || entry->name != model->second || !entry->members.empty())
++        return refuse(q.path, 404, "not_found_error", "no managed model of that name");
++    if (!entry->handoff_token.empty() && entry->handoff_token != token)
++        return refuse(q.path, 409, "conflict", "model is fenced by a different handoff");
++    if (!admit && (entry->leases || entry->waiting || entry->state == State::Loading ||
++                   entry->state == State::Closing ||
++                   entry->chat_priorities->has_active_answers(rad_mono_ns() / 1000)))
++        return refuse(q.path, 409, "conflict", "model has an active answer or request");
++    entry->handoff_token = admit ? std::string() : token;
++    return HttpResponse::json_body(200, json{{"model", entry->name}, {"token", token}, {"admit", admit}}.dump());
+ }
+ 
+ bool Front::is_virtual(const std::string& name) const {
+@@ -660,7 +695,7 @@
+     if (virt) ++virt->waiting;
+     const int64_t seed_wait = t->wait_ms; /* whose timeout seeded *until_ns below */
+     for (;;) {
+-        if (t->removed) break;
++        if (t->removed || !t->handoff_token.empty()) break;
+         if (t->state == State::Open) break;
+         if (t->state == State::Failed) {
+             if (rad_mono_ns() < t->retry_ns) break;
+@@ -686,6 +721,10 @@
+     if (t->removed) {
+         *refusal = refuse(path, 404, "not_found_error",
+                           "model '" + named(t) + "' is no longer served here");
++        return Got::Refused;
++    }
++    if (!t->handoff_token.empty()) {
++        *refusal = refuse(path, 503, "service_unavailable", "model admission is closed for handoff");
+         return Got::Refused;
+     }
+     if (t->state == State::Failed) {
+@@ -1193,6 +1232,8 @@
+                     if (!row.routes.empty()) card["routes_to"] = row.routes;
+                 }
+                 for (const auto& [k, v] : extra.items()) card[k] = v;
++                if (!card.contains("max_model_len") && extra.contains("configured_max_model_len"))
++                    card["max_model_len"] = extra["configured_max_model_len"];
+             }
+             data.push_back(card);
+             if (own)
+--- a/core/server/front.h
++++ b/core/server/front.h
+@@ -251,7 +251,8 @@
+         bool                     removed = false;
+         bool                     cvec_names = false;
+         std::shared_ptr<ChatAnswerPriorities> chat_priorities;
++        std::string handoff_token;
+         int64_t                  leases = 0;
+         int64_t                  quiet_leases = 0;
+         int64_t                  waiting = 0;
+         /* Leases taken under the name `name:adapter`, keyed by what the request put after the
+@@ -255,6 +256,7 @@
+     /* The entry `model` resolves to (a name, an alias, or `base` of base:adapter), under mu_. */
+     Entry* resolve(const std::string& model);
+     HttpResponse handle_chat_scheduling(const HttpRequest& request);
++    HttpResponse handle_chat_admission(const HttpRequest& request);
+     /* The member a virtual entry currently routes to (caller holds mu_): the first of its
+      * members that is Open, else one already Loading (to join its load), else the preferred
+      * member. Null when the pool names nothing the Front can serve. `e` itself when ordinary. */
+--- a/core/server/iface.h
++++ b/core/server/iface.h
+@@ -151,7 +151,7 @@
+     /* The runtime LoRA this row runs under; "" for the base. */
+     std::string lora;
+     /* The request's session label (OpenAI session_id or Anthropic metadata.user_id); "" when unset. */
+-    std::string session_id;
++    std::string session_id, request_nonce;
+     double      age_s = 0;
+     double      phase_elapsed_ms = -1;    /* negative if unavailable */
+     bool        waiting_for_slot = false;
+--- a/core/server/oai.cpp
++++ b/core/server/oai.cpp
+@@ -917,6 +917,15 @@
+      * /sessions and the dashboard. A non-string value is ignored. */
+     auto sid = b.find("session_id");
+     if (sid != b.end() && sid->is_string()) r->session_label = session_label_of(sid->get<std::string>());
++    const auto read_opaque_id = [&](const char* key) -> std::string {
++        const auto entry = b.find(key);
++        if (entry == b.end() || !entry->is_string()) return {};
++        const auto& value = entry->get_ref<const std::string&>();
++        return value.size() == 32 && value.find_first_not_of("0123456789abcdef") == std::string::npos
++            ? value : std::string();
++    };
++    r->request_nonce = read_opaque_id("coherence_request_nonce");
++    r->answer_owner = read_opaque_id("coherence_answer");
+ 
+     /* The windowed no-repeat-ngram ban (core/sample/sampler.h): `ngram_ban_n` is the banned
+      * n-gram's length and `ngram_window` how far back it looks; the checkpoint's own generation
+--- a/core/server/oai.h
++++ b/core/server/oai.h
+@@ -100,6 +100,7 @@
+     /* The client's conversation name (OpenRouter's `session_id`), "" if none; only a label on
+      * /sessions. */
+     std::string session_label;
++    std::string request_nonce, answer_owner;
+     /* The build, as OpenAI's and llama.cpp's `system_fingerprint`. */
+     std::string system_fingerprint;
+ 
+--- a/core/server/server.cpp
++++ b/core/server/server.cpp
+@@ -641,6 +641,8 @@
+             rq.media = r.prompts[p].media;
+             rq.history_end = r.prompts[p].history_end;
+             rq.session_label = r.session_label;
++            rq.request_nonce = r.request_nonce;
++            rq.answer_owner = r.answer_owner;
+             rq.chat_scheduling = r.chat_scheduling;
+             rq.chat_tool_candidate = r.chat_scheduling && r.parse_tools && r.reply_parser;
+             rq.lora_slot = lora_slot;
+@@ -2228,7 +2230,11 @@
+ 
+ HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
+     r.peer = req.peer;
+-    r.chat_scheduling = scheduled_chat(req, r);
++    const bool pi_request = r.endpoint == Endpoint::Chat && r.shape == ApiShape::OpenAI &&
++        r.n_choices() == 1 && deps_.front && deps_.front->caller_is_operator(req);
++    r.chat_scheduling = pi_request && !coherence_chat_id(r.session_label).empty();
++    if (!pi_request) r.request_nonce.clear();
++    if (!r.chat_scheduling) r.answer_owner.clear();
+     if (auto no = admit(r.n_choices(), req.peer, r.shape, r.prompts.size() > 1 ? "prompt" : "n"))
+         return *no;
+     prepare_generated_history(r, false);
+--- a/tests/front_test.cpp
++++ b/tests/front_test.cpp
+@@ -819,7 +819,40 @@
+     change["priority"] = 1;
+     change["client"] = std::string(32, 'd');
+     const auto conflict = post();
+-    REQUIRE(conflict && conflict->status == 400);
++    REQUIRE(conflict && conflict->status == 409);
++    const char* admission = "/v1/chat/admission?model=qwen";
++    const std::string token(32, 'a');
++    const auto set_admission = [&](bool admit) {
++        return client.Post(admission, json{{"token", token}, {"admit", admit}}.dump(), "application/json");
++    };
++    const auto busy = set_admission(false);
++    REQUIRE(busy && busy->status == 409);
++    change["client"] = std::string(32, 'b');
++    change["sequence"] = 3;
++    change["active"] = false;
++    const auto released = post();
++    REQUIRE(released && released->status == 200);
++    change["client"] = std::string(32, 'd');
++    change["sequence"] = 1;
++    change["active"] = true;
++    const auto new_owner = post();
++    REQUIRE(new_owner && new_owner->status == 200);
++    change["sequence"] = 2;
++    change["active"] = false;
++    const auto new_released = post();
++    REQUIRE(new_released && new_released->status == 200);
++    change["client"] = std::string(32, 'b');
++    change["active"] = true;
++    const auto delayed_heartbeat = post();
++    REQUIRE(delayed_heartbeat && delayed_heartbeat->status == 400);
++
++    const auto closed = set_admission(false);
++    REQUIRE(closed && closed->status == 200);
++    const auto refused = client.Post("/v1/chat/completions",
++        R"({"model":"qwen","messages":[{"role":"user","content":"test"}]})", "application/json");
++    REQUIRE(refused && refused->status == 503);
++    const auto reopened = set_admission(true);
++    REQUIRE(reopened && reopened->status == 200);
+     CHECK(demand.empty());
+ }
+ 
+--- a/tests/sched_test.cpp
++++ b/tests/sched_test.cpp
+@@ -11048,10 +11048,12 @@
+     policy->enabled = true;
+     f.sch.set_chat_priorities(policy);
+     const std::string active(64, 'a'), priority(64, 'b'), normal(64, 'c');
+-    auto submit = [&](std::string label, int max_tokens) {
++    auto submit = [&](std::string label, int max_tokens, bool owned = true) {
+         auto request = f.request(16, max_tokens);
+         request->chat_scheduling = true;
+         request->session_label = std::move(label);
++        if (owned && coherence_chat_id(request->session_label) == priority)
++            request->answer_owner = std::string(32, '4');
+         return f.add(std::move(request));
+     };
+     const uint64_t first = submit("coherence-" + active, 10);
+@@ -11071,6 +11073,8 @@
+     CHECK_EQ(f.sch.plan().e.front().seq, high);
+     CHECK_OK(f.commit(7, 1));
+ 
++    CHECK(f.sch.step() == nullptr);
++    submit("coherence-" + priority, 10, false);
+     CHECK(f.sch.step() == nullptr);
+     const uint64_t continuation = submit("pi-compaction-" + priority +
+         "-44239f42-74fb-4a9f-b1a8-dbb7bff57031", 10);

@@ -1,0 +1,802 @@
+diff --git a/core/engine.cpp b/core/engine.cpp
+index b71f5e1..0f563bf 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -3695,6 +3695,27 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
+             [this](uint64_t seq, int32_t slot, int64_t pos, int32_t rows, bool prefill,
+                    int64_t floor) { return capture_response_end(seq, slot, pos, rows, prefill, floor); };
+     }
++    if (supports_chat_preemption()) {
++        sched_.set_chat_preemption(
++            [this](uint64_t seq, int64_t length) {
++                return ranks_[0]->kv.can_fit_beside_parked(seq, length);
++            },
++            [this](uint64_t seq, int64_t pos, bool save) -> int {
++                auto& rank = *ranks_[0];
++                const int64_t bytes = rank.kv.parked_state_bytes();
++                if (bytes <= 0) return RAD_E_UNSUPPORTED;
++                if (!parked_chat_state_.enabled()) {
++                    if (!save) return RAD_E_STATE;
++                    RAD_TRY(parked_chat_state_.open(bytes, bytes));
++                    if (parked_chat_state_.alloc() < 0) return RAD_E_NOMEM;
++                }
++                int fence = RAD_OK;
++                const int status = rank.kv.transfer_parked_state(seq, pos, parked_chat_state_.at(0), save,
++                                                                 rank.ctx.stream(), &fence);
++                if (fence < 0) memory_fence_status_.store(fence, std::memory_order_release);
++                return status;
++            });
++    }
+     /* The restore path, installed only when the tiers are on. The scheduler calls it before the
+      * admission lookup without knowing about tiers, so it is a callable rather than an include in
+      * core/sched.
+@@ -5156,6 +5177,11 @@ bool Engine::state_slots_of(uint64_t seq, std::vector<int32_t>* out) const {
+     return any || (kv.has_window_snapshot() && kv.has_sequence(seq));
+ }
+ 
++bool Engine::supports_chat_preemption() const {
++    return response_end_enabled_ && ranks_.size() == 1 && cfg_.max_seqs == 1 &&
++           block_drafting() && !tree_ && !mtp_couple_ && ranks_[0]->kv.parked_state_bytes() > 0;
++}
++
+ /* Commit holds this verify intact while the scheduler selects its accepted
+  * prefix. Capture folds its records into a private slot. The normal next
+  * decode still owns the original anchor and the entire factor journal. */
+@@ -6081,7 +6107,11 @@ int Engine::run_server() {
+     o.plugin_words = ranks_.empty() ? 0 : ranks_[0]->program.plugin_words;
+     o.model_id = !cfg_.served_model_name.empty() ? cfg_.served_model_name
+                : meta_.name && *meta_.name       ? meta_.name : "radiance";
+-    if (front_) sched_.set_chat_priorities(front_->chat_priorities(o.model_id));
++    if (front_) {
++        auto priorities = front_->chat_priorities(o.model_id);
++        if (priorities && !supports_chat_preemption()) priorities->preemption = false;
++        sched_.set_chat_priorities(std::move(priorities));
++    }
+     o.control_vector_variant = cfg_.control_vector_variant;
+     if (!o.control_vector_variant.empty() && o.control_vector_variant == o.model_id) {
+         RAD_ERR("--control-vector-variant '%s' is the served model's own name, so a request "
+diff --git a/core/engine.h b/core/engine.h
+index 08a3cb5..76fe122 100644
+--- a/core/engine.h
++++ b/core/engine.h
+@@ -806,6 +806,8 @@ private:
+     std::vector<int32_t>          draft_rows_;
+     std::vector<int32_t>          ckpt_win_;    /* KVManager::window_rows, same reuse */
+     bool state_slots_of(uint64_t seq, std::vector<int32_t>* out) const;
++    bool supports_chat_preemption() const;
++    HostArena parked_chat_state_;
+     bool capture_response_end(uint64_t seq, int32_t slot, int64_t pos, int32_t rows,
+                               bool prefill, int64_t draft_floor);
+     bool response_end_enabled_ = false;
+diff --git a/core/fleet/fleet.cpp b/core/fleet/fleet.cpp
+index 563a511..bbfbd8f 100644
+--- a/core/fleet/fleet.cpp
++++ b/core/fleet/fleet.cpp
+@@ -2827,7 +2827,8 @@ std::string Fleet::reload() {
+              * same lock hold that registers it -- no request can see it registered but unrouted. */
+             front_.add(e.name, e.aliases, nf.load_timeout_ms, required, {},
+                        e.cfg.control_vector_slots > 0,
+-                      e.cfg.coherence_chat_scheduling && e.cfg.max_seqs == 1);
++                       e.cfg.coherence_chat_scheduling && e.cfg.max_seqs == 1,
++                       e.cfg.checkpoint_response_end && e.cfg.checkpoint_draft_window_ram);
+             RAD_INFO("model %s: added", e.name.c_str());
+             continue;
+         }
+@@ -2844,7 +2845,8 @@ std::string Fleet::reload() {
+         }
+         front_.update(e.name, e.aliases, nf.load_timeout_ms, required,
+                       e.cfg.control_vector_slots > 0,
+-                      e.cfg.coherence_chat_scheduling && e.cfg.max_seqs == 1);
++                      e.cfg.coherence_chat_scheduling && e.cfg.max_seqs == 1,
++                      e.cfg.checkpoint_response_end && e.cfg.checkpoint_draft_window_ram);
+     }
+     /* Virtual ids follow the file: (re)register the ones it names, drop the ones it does not. */
+     for (const VirtualEntry& v : nf.virtuals)
+@@ -3540,7 +3542,8 @@ int Fleet::run() {
+         const bool required = e.pin || fc_.models.size() == 1;
+         front_.add(e.name, e.aliases, fc_.load_timeout_ms, required, {},
+                    e.cfg.control_vector_slots > 0,
+-                   e.cfg.coherence_chat_scheduling && e.cfg.max_seqs == 1);
++                   e.cfg.coherence_chat_scheduling && e.cfg.max_seqs == 1,
++                   e.cfg.checkpoint_response_end && e.cfg.checkpoint_draft_window_ram);
+         if (required) preload.push_back(e.name);
+     }
+     /* Virtual ids (docs/MULTIMODEL.md §8.5) join after the models: their members must be entries
+diff --git a/core/mem/kv.cpp b/core/mem/kv.cpp
+index 0262b1f..909d5e4 100644
+--- a/core/mem/kv.cpp
++++ b/core/mem/kv.cpp
+@@ -1185,6 +1185,96 @@ bool KVManager::can_grow(uint64_t id, int64_t n_tokens) const {
+     return true;
+ }
+ 
++bool KVManager::can_fit_beside_parked(uint64_t id, int64_t n_tokens) const {
++    const Seq* seq = find(id);
++    if (!seq || n_tokens <= 0) return false;
++    for (const auto& group : plans_) {
++        if (!group.paged()) continue;
++        const int64_t retained = group.ram_draft_window() ? 0 : seq->blocks[(size_t)group.index].size();
++        if (blocks_for(group.index, n_tokens) > group.n_blocks - retained) return false;
++    }
++    return true;
++}
++
++int64_t KVManager::parked_state_bytes() const {
++    int64_t bytes = draft_window_bytes();
++    if (bytes <= 0) return 0;
++    for (const auto& group : plans_)
++        if (group.stateful() && !group.zero)
++            bytes += group.bytes_per_state * group.state_copies;
++    return bytes;
++}
++
++int KVManager::transfer_parked_state(uint64_t id, int64_t pos, void* host, bool save, RadStream stream,
++                                     int* fence_status) {
++    Seq* seq = find(id);
++    const int64_t draft_bytes = draft_window_bytes();
++    if (!seq || seq->n_tokens < pos || !host || pos <= 0 || draft_bytes <= 0) return RAD_E_INVAL;
++    if (has_runtime_window(id)) return RAD_E_UNSUPPORTED;
++    for (const auto& group : plans_) {
++        if (!group.stateful() || group.zero) continue;
++        const int32_t state = seq->state[(size_t)group.index];
++        if (save ? state < 0 : state >= 0 || free_states(group.index) < 1) return RAD_E_STATE;
++    }
++
++    std::vector<int32_t> draft_rows;
++    if (!save) {
++        RAD_TRY(seed_window(id, pos, true));
++        const size_t clear_before = clears_.size();
++        for (const auto& group : plans_)
++            if (group.stateful() && !group.zero)
++                RAD_TRY(grab_state(group.index, &seq->state[(size_t)group.index]));
++        // The image supplies every copy in each restored state slot.
++        clears_.resize(clear_before);
++    }
++    if (!window_rows(id, pos, &draft_rows, nullptr, 0)) return RAD_E_STATE;
++    auto* dest = static_cast<char*>(host);
++    ck_segs_.clear();
++    RAD_TRY(append_window_copies(dest, draft_bytes, save, draft_rows, true));
++    int status = ck_segs_.empty() ? RAD_OK :
++        rad_memcpy_list_async(ck_segs_.data(), (int)ck_segs_.size(), 0, stream);
++    dest += draft_bytes;
++    for (const auto& group : plans_) {
++        if (status < 0) break;
++        if (!group.stateful() || group.zero) continue;
++        const int64_t layer = group.layer_bytes_per_state();
++        const int32_t state = seq->state[(size_t)group.index];
++        for (int64_t copy = 0; copy < group.state_copies; ++copy) {
++            auto* device = state_ptr(group.index, 0, state + (int32_t)(copy * group.n_seq_states()));
++            status = save
++                ? rad_memcpy_2d_async(dest, layer, device, group.layer_stride(), layer, group.n_layers, stream)
++                : rad_memcpy_2d_async(device, group.layer_stride(), dest, layer, layer, group.n_layers, stream);
++            dest += layer * group.n_layers;
++            if (status < 0) break;
++        }
++    }
++    // Fence even when enqueue fails midway; the reusable host buffer stays live.
++    const int fence = rad_stream_sync(stream);
++    if (fence < 0) {
++        if (fence_status) *fence_status = fence;
++        return fence;
++    }
++    if (status < 0) return status;
++    if (save) {
++        // Retire the draft's unused reservations only after the GPU fence.
++        // Its next proposal's token IDs stay on the request.
++        RAD_TRY(rollback(id, pos));
++        for (const auto& group : plans_) {
++            const size_t g = (size_t)group.index;
++            if (group.stateful() && seq->state[g] >= 0) {
++                drop_state(group.index, seq->state[g]);
++                seq->state[g] = -1;
++            } else if (group.ram_draft_window()) {
++                for (const int32_t block : seq->blocks[g]) drop_block(group.index, block);
++                seq->blocks[g].clear();
++                seq->first_block_pos[g] = 0;
++                seq->dirty_from[g] = 0;
++            }
++        }
++    }
++    return RAD_OK;
++}
++
+ /* Nothing is running. A preempted sequence has already dropped its slot (preempt); a slot still
+  * held by a sequence at zero tokens, or missing from both the free list and every sequence, is
+  * what keeps can_grow false on an empty pool. Put those back. A sequence that holds tokens keeps
+diff --git a/core/mem/kv.h b/core/mem/kv.h
+index 5811a9a..ec5d6ea 100644
+--- a/core/mem/kv.h
++++ b/core/mem/kv.h
+@@ -489,6 +489,13 @@ public:
+      * nor held. The scheduler calls this only when nothing is running or just admitted
+      * (IKVManager::release_idle_states). */
+     int release_idle_states();
++    /* One live response can hand its state slots and draft window to another.
++     * The stream is fenced before ownership changes; full attention pages
++     * stay with the same sequence in the memory allocator. */
++    bool can_fit_beside_parked(uint64_t seq, int64_t n_tokens) const;
++    int64_t parked_state_bytes() const;
++    int transfer_parked_state(uint64_t seq, int64_t pos, void* host, bool save, RadStream stream,
++                              int* fence_status = nullptr);
+ 
+     /* Blocks a paged group can still hand out, including the lendable part. */
+     int64_t available_blocks(int32_t group) const;
+diff --git a/core/sched/chat_scheduling.h b/core/sched/chat_scheduling.h
+index 64d3296..ce3123a 100644
+--- a/core/sched/chat_scheduling.h
++++ b/core/sched/chat_scheduling.h
+@@ -36,11 +36,12 @@ inline std::string_view coherence_chat_id(std::string_view label) {
+     return label.substr(0, 64);
+ }
+ 
+-/* Match the lease and response-boundary policy in Coherence's chat_scheduling.py.
+- * The native engine supports priorities 0 and 1 while its mid-round resume is unqualified. */
++/* Match the lease and response-boundary policy in Coherence's chat_scheduling.py. */
+ class ChatAnswerPriorities {
+ public:
+-    static constexpr int max_priority = 1;
++    static constexpr int interrupt_priority = 2;
++    std::atomic<bool> preemption{false};
++    int max_priority() const { return preemption ? interrupt_priority : 1; }
+     static constexpr int64_t lease_us = 60'000'000;
+     static constexpr int64_t tool_grace_us = 2'000'000;
+     static constexpr int64_t outcome_ack_us = 250'000;
+@@ -62,7 +63,7 @@ public:
+     const char* update(const Update& value, int64_t now) {
+         if (!chat_hex_id(value.chat_id, 64) || !chat_hex_id(value.client, 32) ||
+             !chat_hex_id(value.answer, 32) || value.sequence == 0 || value.sequence >= (1ULL << 53) ||
+-            value.priority < 0 || value.priority > max_priority)
++            value.priority < 0 || value.priority > max_priority())
+             return "invalid answer priority update";
+         std::lock_guard<std::mutex> lk(mu_);
+         std::erase_if(owners_, [now](const auto& item) {
+diff --git a/core/sched/scheduler.cpp b/core/sched/scheduler.cpp
+index b2835ac..17dcf44 100644
+--- a/core/sched/scheduler.cpp
++++ b/core/sched/scheduler.cpp
+@@ -166,6 +166,129 @@ void Scheduler::set_chat_priorities(std::shared_ptr<ChatAnswerPriorities> priori
+     chat_handover_.select(0);
+ }
+ 
++void Scheduler::set_chat_preemption(std::function<bool(uint64_t, int64_t)> can_share,
++                                    std::function<int(uint64_t, int64_t, bool)> transfer) {
++    std::lock_guard<std::mutex> lk(mu_);
++    chat_can_share_ = std::move(can_share);
++    chat_transfer_ = std::move(transfer);
++}
++
++bool Scheduler::chat_request_can_share(const SchedReq& s, uint64_t parked) {
++    const Request& request = *s.req;
++    const int64_t available = ctx_limit_ > 0 ? ctx_limit_ : INT64_MAX;
++    const int64_t output = request.max_tokens > 0
++        ? std::max<int64_t>(0, request.max_tokens - (int64_t)request.output.size())
++        : available - std::min(available, s.seq_len());
++    if (s.seq_len() >= available || server::sink_cancelled(request.sink)) return false;
++    const int64_t end = s.seq_len() + std::min(output, available - s.seq_len());
++    const int64_t slack = std::min<int64_t>(std::max(0, cfg_.n_spec), available - end);
++    return chat_can_share_(parked, end + slack);
++}
++
++void Scheduler::update_chat_preemption() {
++    if (!chat_priorities_ || !chat_transfer_ || max_in_flight() != 1 || step_open_ || next_open_) return;
++    const int64_t now = mono_us();
++    if (chat_parked_ >= 0) {
++        if (!running_.empty() || free_cards_.empty()) return;
++        auto& parked = *reqs_[(size_t)chat_parked_];
++        auto& request = *parked.req;
++        if (server::sink_cancelled(request.sink)) {
++            close_request(parked, ReqState::Cancelled, "cancelled", false, false);
++            return;
++        }
++        const auto selected = prepare_chat_admission(now);
++        // An interrupted reply resumes ahead of equal-priority waiters when
++        // the higher-priority answer releases its reservation.
++        bool defer_resume = false;
++        if (selected) {
++            defer_resume = *selected != request_chat_id(request) || active_answer_ != request.answer_owner;
++            if (defer_resume && !selected->empty()) {
++                // A reserved continuation may return from a tool with a much
++                // larger prompt. Let the parked request release its pages
++                // before serving a continuation that cannot fit beside it.
++                bool blocked = false;
++                bool fits = false;
++                for (int32_t slot : waiting_) {
++                    const auto& waiter = *reqs_[(size_t)slot];
++                    if (request_chat_id(*waiter.req) != *selected || waiter.req->answer_owner != active_answer_)
++                        continue;
++                    if (chat_request_can_share(waiter, request.id)) fits = true;
++                    else blocked = true;
++                }
++                if (blocked && !fits) defer_resume = false;
++            }
++        } else {
++            const int level = chat_priorities_->level(request_chat_id(request), request.answer_owner, now);
++            for (int32_t slot : waiting_) {
++                auto& waiter = *reqs_[(size_t)slot];
++                if (chat_priorities_->level(request_chat_id(*waiter.req), waiter.req->answer_owner, now) > level &&
++                    (!waiter.req->media || media_ready(waiter)) && chat_request_can_share(waiter, request.id)) {
++                    defer_resume = true;
++                    break;
++                }
++            }
++        }
++        std::sort(waiting_.begin(), waiting_.end(), [&](int32_t a, int32_t b) { return ahead_of(a, b); });
++        if (defer_resume) return;
++        const int rc = chat_transfer_(request.id, request.n_computed, false);
++        if (rc < 0) {
++            close_request(parked, ReqState::Failed, "priority_restore", false, false, rc,
++                          "could not restore the parked response");
++            return;
++        }
++        queue_erase(waiting_, parked.slot);
++        running_.push_back(parked.slot);
++        chat_parked_ = -1;
++        parked.card = free_cards_.back();
++        free_cards_.pop_back();
++        parked.running = true;
++        request.state = ReqState::Running;
++        parked.phase_started_us = now;
++        select_chat(request, now);
++        server::sink_admitted(request.sink);
++        return;
++    }
++    if (!chat_priorities_->enabled || !chat_priorities_->preemption ||
++        running_.size() != 1 || waiting_.empty()) return;
++
++    auto& running = *reqs_[(size_t)running_.front()];
++    auto& request = *running.req;
++    const int urgent = ChatAnswerPriorities::interrupt_priority;
++    if (request.n_computed <= 0 || running.exporting || running.export_copy ||
++        server::sink_cancelled(request.sink) ||
++        chat_priorities_->level(request_chat_id(request), request.answer_owner, now) >= urgent)
++        return;
++    for (int32_t slot : waiting_) {
++        auto& waiter = *reqs_[(size_t)slot];
++        const auto chat = request_chat_id(*waiter.req);
++        if (chat.empty() || chat == request_chat_id(request) ||
++            chat_priorities_->level(chat, waiter.req->answer_owner, now) != urgent ||
++            (waiter.req->media && !media_ready(waiter)) || !chat_request_can_share(waiter, request.id))
++            continue;
++        if (chat_transfer_(request.id, request.n_computed, true) < 0) return;
++        const int64_t parked_at = mono_us();
++        if (chat_priorities_->level(chat, waiter.req->answer_owner, parked_at) != urgent ||
++            chat_priorities_->level(request_chat_id(request), request.answer_owner, parked_at) >= urgent ||
++            server::sink_cancelled(waiter.req->sink)) {
++            const int rc = chat_transfer_(request.id, request.n_computed, false);
++            if (rc < 0)
++                close_request(running, ReqState::Failed, "priority_restore", false, false, rc,
++                              "could not restore the parked response");
++            return;
++        }
++        chat_parked_ = running.slot;
++        drop_card(running);
++        running.running = false;
++        running.phase_started_us = parked_at;
++        request.state = ReqState::Waiting;
++        running_.pop_back();
++        queue_insert(waiting_, running.slot);
++        server::sink_preempted(request.sink);
++        ++m_.preemptions;
++        return;
++    }
++}
++
+ void Scheduler::chat_tool_outcome(uint64_t id, bool is_tool) {
+     std::lock_guard<std::mutex> lk(mu_);
+     if (chat_handover_.acknowledge(id, is_tool)) wake();
+@@ -673,7 +796,9 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
+ 
+ void Scheduler::fini() {
+     for (auto& s : reqs_)
+-        if (s && s->req && (s->running || s->pending_free)) kv_->free_sequence(s->req->id);
++        if (s && s->req && (s->running || s->pending_free || s->slot == chat_parked_))
++            kv_->free_sequence(s->req->id);
++    chat_parked_ = -1;
+     builder_.fini();
+     reqs_.clear();
+     free_slots_.clear();
+@@ -1273,6 +1398,10 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
+      * owned. insert() takes its own KV references, so the blocks survive the free below. Cancelled
+      * and failed requests are published too; their prompts were computed, and a client that hangs
+      * up mid-answer is likely to ask for that prefix again. */
++    if (chat_parked_ == s.slot) {
++        chat_parked_ = -1;
++        publish = false;  // Its draft window and recurrent state are parked in RAM.
++    }
+     if (publish) {
+         // A budget can end inside an accepted verify. Its last emitted token then
+         // completes a page beyond the saved frontier. Keep that page exclusive
+@@ -1680,7 +1809,10 @@ int Scheduler::requests_locked(ReqStat* out, int max) const {
+         o.running         = s.running;
+         o.prefilling      = r.state == ReqState::Running && s.needs_prefill();
+         o.waiting_for_slot = r.state == ReqState::Waiting && slots_full;
+-        if ((r.state == ReqState::Waiting || r.state == ReqState::Preempted) &&
++        if (s.slot == chat_parked_) {
++            o.scheduler_phase = "priority_wait";
++            o.blocking_session_id = "coherence-" + active_chat_;
++        } else if ((r.state == ReqState::Waiting || r.state == ReqState::Preempted) &&
+             (chat_wait_ == ChatWait::Parser ||
+              (chat_wait_ != ChatWait::None &&
+               (request_chat_id(r) != active_chat_ || r.answer_owner != active_answer_)))) {
+@@ -2923,9 +3055,6 @@ const RadBatch* Scheduler::step(int* status) {
+     if (status) *status = RAD_OK;
+     std::lock_guard<std::mutex> lk(mu_);
+     chat_wait_ = ChatWait::None;
+-    /* A cycle opens here, so its head depth is chosen here (scheduler.h, draft_cycle). */
+-    draft_cycle();
+-
+     /* The drafter's snapshots describe the previous step and nothing reads them now. block_end()
+      * and serial_end() normally clear them; this covers a drafter that stopped part way, so a
+      * stale snapshot cannot keep deferring a release. */
+@@ -2940,6 +3069,9 @@ const RadBatch* Scheduler::step(int* status) {
+     step_decode_tok_ = 0;
+     mixed_target_prefill_planned_ = 0;
+     mixed_target_prefill_continues_ = false;
++    update_chat_preemption();
++    /* Choose the draft depth for the request that will actually run. */
++    draft_cycle();
+ 
+     /* A preempted prefill waits for the whole-recompute gate so it cannot loop. That wait is
+      * bounded here, for every overdue preempted request, not only the queue head: a head that
+@@ -3441,6 +3573,11 @@ const RadBatch* Scheduler::step(int* status) {
+             SchedReq& s = *reqs_[(size_t)slot];
+             if (held_chat && (held_chat->empty() || request_chat_id(*s.req) != *held_chat ||
+                               s.req->answer_owner != active_answer_)) { ++at; continue; }
++            if (chat_parked_ >= 0 &&
++                (slot == chat_parked_ || !chat_request_can_share(s, reqs_[(size_t)chat_parked_]->req->id))) {
++                ++at;
++                continue;
++            }
+             /* Generation reserves one position after the prompt. An embedding consumes just
+              * the prompt, so its exact context boundary fits without a generation slot.
+              * close_request removes a refused input from waiting_, so `at` names the next one. */
+diff --git a/core/sched/scheduler.h b/core/sched/scheduler.h
+index 23bea1a..8437e98 100644
+--- a/core/sched/scheduler.h
++++ b/core/sched/scheduler.h
+@@ -271,6 +271,9 @@ public:
+      * added or cancelled, or wake()), else after `max` at the latest. */
+     uint64_t wake_seq();
+     void set_chat_priorities(std::shared_ptr<ChatAnswerPriorities> priorities);
++    /* Engine callbacks run at a step boundary under the scheduler lock. */
++    void set_chat_preemption(std::function<bool(uint64_t, int64_t)> can_share,
++                             std::function<int(uint64_t, int64_t, bool)> transfer);
+     void chat_tool_outcome(uint64_t id, bool is_tool);
+     void     wait_idle(uint64_t seen, std::chrono::microseconds max);
+     void     wake();
+@@ -910,6 +913,11 @@ private:
+     std::vector<int32_t>    debug_oracle_;
+     static constexpr double kDebugMiss = 0.3;
+ 
++    bool chat_request_can_share(const SchedReq& s, uint64_t parked);
++    void update_chat_preemption();
++    std::function<bool(uint64_t, int64_t)> chat_can_share_;
++    std::function<int(uint64_t, int64_t, bool)> chat_transfer_;
++    int32_t chat_parked_ = -1;
+     std::optional<std::string_view> prepare_chat_admission(int64_t now);
+     void select_chat(const Request& request, int64_t now);
+     std::shared_ptr<ChatAnswerPriorities> chat_priorities_;
+diff --git a/core/server/front.cpp b/core/server/front.cpp
+index ddb042c..f56c68b 100644
+--- a/core/server/front.cpp
++++ b/core/server/front.cpp
+@@ -269,7 +269,7 @@ void Front::route(const std::string& method, const std::string& path, Handler h)
+ 
+ void Front::add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
+                 bool required, const std::vector<std::string>& members, bool cvec_names,
+-                bool chat_scheduling) {
++                bool chat_scheduling, bool chat_preemption) {
+     std::lock_guard<std::mutex> lk(mu_);
+     /* A name served before (a virtual id that a reload turned into a model, or the reverse)
+      * keeps its entry, and `members` restates what it is now: routing and registration land in
+@@ -282,6 +282,7 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
+             p->members = members;
+             p->cvec_names = cvec_names;
+             p->chat_priorities->enabled = chat_scheduling;
++            p->chat_priorities->preemption = chat_preemption;
+             changed_.notify_all();
+             return;
+         }
+@@ -294,11 +295,12 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
+     e->cvec_names = cvec_names;
+     e->chat_priorities = std::make_shared<ChatAnswerPriorities>();
+     e->chat_priorities->enabled = chat_scheduling;
++    e->chat_priorities->preemption = chat_preemption;
+     entries_.push_back(std::move(e));
+ }
+ 
+ void Front::update(const std::string& name, const std::vector<std::string>& aliases,
+-                   int64_t wait_ms, bool required, bool cvec_names, bool chat_scheduling) {
++                   int64_t wait_ms, bool required, bool cvec_names, bool chat_scheduling, bool chat_preemption) {
+     std::lock_guard<std::mutex> lk(mu_);
+     for (auto& p : entries_)
+         if (p->name == name && !p->removed) {
+@@ -307,6 +309,7 @@ void Front::update(const std::string& name, const std::vector<std::string>& alia
+             p->required = required;
+             p->cvec_names = cvec_names;
+             p->chat_priorities->enabled = chat_scheduling;
++            p->chat_priorities->preemption = chat_preemption;
+         }
+ }
+ 
+@@ -336,7 +339,7 @@ HttpResponse Front::handle_chat_scheduling(const HttpRequest& q) {
+     if (q.method == "GET") {
+         return HttpResponse::json_body(200, json{
+             {"schema", "urn:qwen-r9700:chat-scheduling:v1"},
+-            {"max_priority", Policy::max_priority},
++            {"max_priority", priorities->max_priority()},
+             {"request_ownership", true},
+             {"tool_grace_seconds", Policy::tool_grace_us / 1'000'000}
+         }.dump());
+@@ -352,7 +355,7 @@ HttpResponse Front::handle_chat_scheduling(const HttpRequest& q) {
+         !row.contains("priority") || !row["priority"].is_number_integer() ||
+         !row.contains("active") || !row["active"].is_boolean() ||
+         row["sequence"].get<double>() < 1 || row["sequence"].get<double>() >= (1ULL << 53) ||
+-        row["priority"].get<double>() < 0 || row["priority"].get<double>() > Policy::max_priority)
++        row["priority"].get<double>() < 0 || row["priority"].get<double>() > priorities->max_priority())
+         return refuse(q.path, 400, "invalid_request_error", "invalid answer priority update");
+ 
+     const Policy::Update value{row["chat_id"].get<std::string>(), row["client"].get<std::string>(),
+diff --git a/core/server/front.h b/core/server/front.h
+index 832e5a0..34f0c43 100644
+--- a/core/server/front.h
++++ b/core/server/front.h
+@@ -104,7 +104,7 @@ public:
+      * `cvec_names`: it has control-vector slots, so a request waking it may name one. */
+     void add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
+              bool required, const std::vector<std::string>& members = {}, bool cvec_names = false,
+-             bool chat_scheduling = false);
++             bool chat_scheduling = false, bool chat_preemption = false);
+     /* True for a virtual name (which no fleet command -- load, park, unload, pin, unpin --
+      * addresses). */
+     bool is_virtual(const std::string& name) const;
+@@ -115,7 +115,7 @@ public:
+     void remove(const std::string& name);
+     /* The model's aliases, wait, health requirement and slots change (hot reload). */
+     void update(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
+-                bool required, bool cvec_names = false, bool chat_scheduling = false);
++                bool required, bool cvec_names = false, bool chat_scheduling = false, bool chat_preemption = false);
+     std::shared_ptr<ChatAnswerPriorities> chat_priorities(const std::string& model);
+     /* Called when a request needs a Cold or Parked model, or a Failed one past its retry time, and
+      * again on every wake-up while the request waits for it. It runs under the Front's lock, so it
+diff --git a/tests/front_test.cpp b/tests/front_test.cpp
+index 954fd11..45a674e 100644
+--- a/tests/front_test.cpp
++++ b/tests/front_test.cpp
+@@ -975,6 +975,7 @@ TEST(local_answer_priority_controls_a_cold_model_without_loading_it) {
+         return local_operator(q, "127.0.0.1", {}, false);
+     });
+     s.front.add("qwen", {}, 1000, false, {}, false, true);
++    s.front.add("qwen4", {}, 1000, false, {}, false, true, true);
+     s.front.add("ordinary", {}, 1000, false);
+     REQUIRE(s.start());
+     auto client = s.client();
+@@ -1003,6 +1004,12 @@ TEST(local_answer_priority_controls_a_cold_model_without_loading_it) {
+     change["priority"] = 2;
+     const auto unqualified = post();
+     REQUIRE(unqualified && unqualified->status == 400);
++    const auto interrupt_caps = client.Get("/v1/chat/scheduling?model=qwen4");
++    REQUIRE(interrupt_caps && interrupt_caps->status == 200);
++    CHECK_EQ(json::parse(interrupt_caps->body)["max_priority"].get<int>(), 2);
++    const auto interrupt = client.Post("/v1/chat/scheduling?model=qwen4", change.dump(), "application/json");
++    REQUIRE(interrupt && interrupt->status == 200);
++    CHECK_EQ(json::parse(interrupt->body)["priority"].get<int>(), 2);
+     change["priority"] = 1;
+     change["client"] = std::string(32, 'd');
+     const auto conflict = post();
+diff --git a/tests/mem_test.cpp b/tests/mem_test.cpp
+index 81b6e10..3bb5272 100644
+--- a/tests/mem_test.cpp
++++ b/tests/mem_test.cpp
+@@ -12123,3 +12123,83 @@ TEST(prefix_cache_drop_vram_preserves_host_tiered_entries_and_checkpoints) {
+         CHECK_EQ(f.ck.used_slots(), 0);
+     }
+ }
++
++TEST(parked_state_roundtrip_preserves_replay_factors_and_the_draft_window) {
++    if (!host_backend_or_skip("parked chat state transfer")) return;
++    Fixture f;
++    f.cfg.n_spec = 4;
++    f.cfg.max_seqs = 1;
++    auto groups = hybrid_groups();
++    auto draft = paged_group("draft", RAD_KV_WINDOW, 2, 16, {6, 7}, 64);
++    draft.drafter = true;
++    groups.push_back(draft);
++    REQUIRE_EQ(f.build_groups(groups), RAD_OK);
++    const int32_t group = (int32_t)groups.size() - 1;
++    const auto* gdn = f.kv.plan(G_GDN);
++    const auto* window = f.kv.plan(group);
++    REQUIRE(gdn && window && window->ram_draft_window());
++    REQUIRE_EQ(gdn->state_copies, 2);
++
++    f.add_ensure(1, 135);
++    std::vector<int32_t> rows;
++    REQUIRE(f.kv.window_rows(1, 135, &rows, nullptr, 0));
++    const auto attention = f.kv.block_table(1, G_FULL);
++    auto state = [&](uint64_t seq, int32_t copy, int32_t layer) {
++        return static_cast<uint8_t*>(f.kv.state_ptr(G_GDN, layer,
++            f.kv.state_slot(seq, G_GDN) + copy * (int32_t)gdn->n_seq_states()));
++    };
++    auto page = [&](int32_t id, int32_t layer) {
++        return static_cast<uint8_t*>(window->base) + layer * window->layer_stride() +
++               id * window->layer_bytes_per_block();
++    };
++    for (int32_t copy = 0; copy < gdn->state_copies; ++copy)
++        for (int32_t layer = 0; layer < gdn->n_layers; ++layer)
++            std::memset(state(1, copy, layer), 10 + 17 * copy + layer, gdn->layer_bytes_per_state());
++    for (size_t i = 0; i < rows.size(); ++i)
++        if (rows[i] >= 0)
++            for (int32_t layer = 0; layer < window->n_layers; ++layer)
++                std::memset(page(rows[i], layer), 35 + (int)i + layer, window->layer_bytes_per_block());
++
++    HostArena image;
++    const int64_t bytes = f.kv.parked_state_bytes();
++    REQUIRE(bytes > f.kv.draft_window_bytes());
++    REQUIRE_EQ(image.open(bytes, bytes), RAD_OK);
++    REQUIRE_EQ(image.alloc(), 0);
++    // The drafter may already have reserved positions past the committed end.
++    REQUIRE_EQ(f.kv.ensure(1, 142), RAD_OK);
++    RadStream stream = nullptr;
++    REQUIRE_EQ(rad_stream_create(&stream, 0), RAD_OK);
++    REQUIRE_EQ(f.kv.transfer_parked_state(1, 135, image.at(0), true, stream), RAD_OK);
++    CHECK_EQ(f.kv.state_slot(1, G_GDN), -1);
++    CHECK(f.kv.block_table(1, group).empty());
++    CHECK(f.kv.block_table(1, G_FULL) == attention);
++    f.add_ensure(2, 128);
++    for (int32_t copy = 0; copy < gdn->state_copies; ++copy)
++        for (int32_t layer = 0; layer < gdn->n_layers; ++layer)
++            std::memset(state(2, copy, layer), 0, gdn->layer_bytes_per_state());
++    for (int32_t block : f.kv.block_table(2, group))
++        for (int32_t layer = 0; layer < window->n_layers; ++layer)
++            std::memset(page(block, layer), 0, window->layer_bytes_per_block());
++    f.kv.free_sequence(2);
++    f.kv.clear_state_clears();
++
++    REQUIRE_EQ(f.kv.transfer_parked_state(1, 135, image.at(0), false, stream), RAD_OK);
++    CHECK(f.kv.state_clears().empty());
++    CHECK(f.kv.block_table(1, G_FULL) == attention);
++    CHECK_EQ(f.kv.seq_tokens(1), 135);
++    REQUIRE(f.kv.window_rows(1, 135, &rows, nullptr, 0));
++    for (int32_t copy = 0; copy < gdn->state_copies; ++copy)
++        for (int32_t layer = 0; layer < gdn->n_layers; ++layer) {
++            const auto* data = state(1, copy, layer);
++            CHECK(std::all_of(data, data + gdn->layer_bytes_per_state(),
++                [&](uint8_t value) { return value == 10 + 17 * copy + layer; }));
++        }
++    for (size_t i = 0; i < rows.size(); ++i)
++        if (rows[i] >= 0)
++            for (int32_t layer = 0; layer < window->n_layers; ++layer) {
++                const auto* data = page(rows[i], layer);
++                CHECK(std::all_of(data, data + window->layer_bytes_per_block(),
++                    [&](uint8_t value) { return value == 35 + (int)i + layer; }));
++            }
++    rad_stream_destroy(stream);
++}
+diff --git a/tests/sched_test.cpp b/tests/sched_test.cpp
+index 373dddb..a3916d3 100644
+--- a/tests/sched_test.cpp
++++ b/tests/sched_test.cpp
+@@ -12153,3 +12153,123 @@ TEST(chat_grace_waits_for_the_parser_and_serves_the_continuation_first) {
+     CHECK_EQ(f.sch.plan().e.front().seq, unrelated);
+     CHECK_OK(f.commit(7, 1));
+ }
++
++TEST(chat_priority_interrupt_preserves_live_progress_and_the_stream) {
++    Fixture f;
++    CHECK_OK(f.start());
++    CHECK_OK(f.sch.set_max_in_flight(1));
++    auto policy = std::make_shared<ChatAnswerPriorities>();
++    policy->enabled = policy->preemption = true;
++    f.sch.set_chat_priorities(policy);
++    std::vector<std::tuple<uint64_t, int64_t, bool>> transfers;
++    bool room = false;
++    f.sch.set_chat_preemption([&](uint64_t, int64_t) { return room; },
++                             [&](uint64_t id, int64_t pos, bool save) {
++                                 transfers.emplace_back(id, pos, save);
++                                 return RAD_OK;
++                             });
++    auto submit = [&](char chat) {
++        auto request = f.request(16, 10);
++        request->chat_scheduling = true;
++        request->session_label = "coherence-" + std::string(64, chat);
++        request->answer_owner = std::string(32, chat);
++        return f.add(std::move(request));
++    };
++    const uint64_t original = submit('a');
++    REQUIRE(f.sch.step() != nullptr);
++    REQUIRE_EQ(f.sch.plan().e.front().seq, original);
++    f.commit_plain(10);
++    const uint64_t ordinary = submit('b');
++    const uint64_t urgent = submit('c');
++    ChatAnswerPriorities::Update update{std::string(64, 'c'), std::string(32, 'd'),
++                                       std::string(32, 'c'), 1, 2, true};
++    auto now = [] {
++        return std::chrono::duration_cast<std::chrono::microseconds>(
++            std::chrono::steady_clock::now().time_since_epoch()).count();
++    };
++    REQUIRE(policy->update(update, now()) == nullptr);
++    REQUIRE(f.sch.step() != nullptr);
++    CHECK_EQ(f.sch.plan().e.front().seq, original);
++    CHECK(transfers.empty());
++    f.commit_plain(11);
++    const int64_t frontier = f.sch.find(original)->n_computed;
++    const auto tokens = f.sch.find(original)->output;
++
++    room = true;
++    REQUIRE(f.sch.step() != nullptr);
++    CHECK_EQ(f.sch.plan().e.front().seq, urgent);
++    REQUIRE_EQ(transfers.size(), 1u);
++    CHECK(transfers.front() == std::make_tuple(original, frontier, true));
++    CHECK(f.sch.find(original)->output == tokens);
++    CHECK_EQ(f.sch.find(original)->n_computed, frontier);
++    CHECK_OK(f.commit(21, 1));
++    CHECK(f.sch.step() == nullptr);  // The priority answer can continue through tools.
++
++    ++update.sequence;
++    update.active = false;
++    REQUIRE(policy->update(update, now()) == nullptr);
++    REQUIRE(f.sch.step() != nullptr);
++    CHECK_EQ(f.sch.plan().e.front().seq, original);
++    CHECK_EQ(f.sch.plan().e.front().ctx_len, frontier);
++    CHECK(!f.sch.plan().e.front().is_prefill);
++    REQUIRE_EQ(transfers.size(), 2u);
++    CHECK(transfers.back() == std::make_tuple(original, frontier, false));
++    f.commit_plain(12);
++    CHECK(f.sch.find(original)->output == (std::vector<int32_t>{10, 11, 12}));
++    CHECK_EQ(f.sch.metrics().preemptions, 1);
++    CHECK_OK(f.sch.cancel(original));
++    REQUIRE(f.sch.step() != nullptr);
++    CHECK_EQ(f.sch.plan().e.front().seq, ordinary);
++    f.commit_plain();
++}
++
++TEST(chat_priority_resumes_partial_prefill_when_urgent_tool_output_needs_its_pages) {
++    Fixture f;
++    CHECK_OK(f.start());
++    CHECK_OK(f.sch.set_max_in_flight(1));
++    auto policy = std::make_shared<ChatAnswerPriorities>();
++    policy->enabled = policy->preemption = true;
++    f.sch.set_chat_priorities(policy);
++    int transfers = 0;
++    f.sch.set_chat_preemption([](uint64_t, int64_t length) { return length < 1000; },
++                             [&](uint64_t, int64_t, bool) {
++                                 ++transfers;
++                                 return RAD_OK;
++                             });
++    auto submit = [&](char chat, int prompt, int budget) {
++        auto request = f.request(prompt, budget);
++        request->chat_scheduling = true;
++        request->session_label = "coherence-" + std::string(64, chat);
++        request->answer_owner = std::string(32, chat);
++        return f.add(std::move(request));
++    };
++
++    const uint64_t original = submit('a', 2048, 4);
++    REQUIRE(f.sch.step() != nullptr);
++    f.commit_plain();
++    const int64_t frontier = f.sch.find(original)->n_computed;
++    REQUIRE(frontier > 0 && frontier < 2048);
++    CHECK(f.sch.find(original)->output.empty());
++
++    const uint64_t urgent = submit('b', 16, 5);
++    const int64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++    REQUIRE(policy->update({std::string(64, 'b'), std::string(32, 'c'), std::string(32, 'b'),
++                            1, 2, true}, now) == nullptr);
++    REQUIRE(f.sch.step() != nullptr);
++    CHECK_EQ(f.sch.plan().e.front().seq, urgent);
++    CHECK_OK(f.commit(7, 1));
++    CHECK(f.sch.step() == nullptr);
++
++    const uint64_t follow = submit('b', 1024, 5);
++    REQUIRE(f.sch.step() != nullptr);
++    CHECK_EQ(f.sch.plan().e.front().seq, original);
++    CHECK_EQ(f.sch.plan().e.front().ctx_len, frontier);
++    CHECK(f.sch.plan().e.front().is_prefill);
++    CHECK_EQ(transfers, 2);
++    f.commit_plain();
++    CHECK_OK(f.sch.cancel(original));
++    REQUIRE(f.sch.step() != nullptr);
++    CHECK_EQ(f.sch.plan().e.front().seq, follow);
++    f.commit_plain();
++}
