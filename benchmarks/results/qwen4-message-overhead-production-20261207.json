@@ -1,0 +1,40 @@
+{
+  "verified_utc": "2026-12-07T12:24:46Z",
+  "model": "qwen4-35b-a3b-uncensored",
+  "invocation": "b6d61658c50b4dbe84212fa792920393",
+  "image": "docker.io/stilldeadcode/radiance@sha256:faa9d6fdc7cccf7dd180270893461c48e81061db1df3e2df60a49045daaf8f6a",
+  "release": "/home/lewis/.local/share/qwen-r9700/qwen4-radiance/releases/message-timing-8d943dfadcd31dcf",
+  "tier_path": "/mnt/ai-nvme/qwen/qwen4-snapshots-message-timing-8d943dfadcd31dcf",
+  "hashes": {
+    "radiance": "8d943dfadcd31dcf5d7ae9146d101dca5113f18d44fddbac3181701b934469f3",
+    "libr4d.so": "aa7baac829884c2e69460bec8081943e2738d40d857adff67f10979e28883b0e",
+    "qwen4exp_fp8.so": "d18b96dea80b239ec37f3440b4d184ff7fc81b6cd01bec7e6175395604bbfacd",
+    "radiance.yaml": "d09e34417aa8e1603be7be6b5d4afdc593aac9533dcfb8305fa5399a88aa76f3"
+  },
+  "service_unit_sha256": "5d66f44dc5c789a54dd5bcb3805da2c1d4618ccafdfc9b058795a72496b8fb4a",
+  "native_patch_sha256": "9b98eba0751a82dc0c1541eab030c99cdf6d1304f8125f9c9d012caa7b1fc565",
+  "desktop_pi_release": "0b53089fd7319ce9784fcfc179ace6f3d587f1630b3430052fac23800bd83545",
+  "rollback": "/home/lewis/.local/share/qwen-r9700/qwen4-radiance/rollback-message-timing.DDLQgj1H",
+  "previous_production_receipt": "qwen4-paced-production-20261207.json",
+  "verification": {
+    "cpu_suites_passed": ["prefill_test", "server_test"],
+    "live_sse": [
+      {
+        "continuous_usage": true,
+        "query_frame": 0,
+        "startup_frame": 2,
+        "first_content_frame": 6,
+        "final_timing_frame": 96
+      },
+      {
+        "continuous_usage": false,
+        "query_frame": 0,
+        "startup_frame": 2,
+        "first_content_frame": 6,
+        "final_timing_frame": 54
+      }
+    ],
+    "startup_fields_match_final_receipt": true,
+    "live_pi_message_at_first_output": "Message · 18 tok prefilled in 28ms (prompt) · 23ms overhead"
+  }
+}

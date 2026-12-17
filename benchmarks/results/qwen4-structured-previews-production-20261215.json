@@ -1,0 +1,88 @@
+{
+  "verified_at": "2026-12-15T02:06:29.350252+00:00",
+  "release": "structured-previews-a6932808c2e9d8e4",
+  "qwen4_runtime": "/mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/structured-previews-a6932808c2e9d8e4",
+  "qwen4_service": "/mnt/ai-nvme/llm/qwen/services/qwen4/releases/structured-previews-a6932808c2e9d8e4",
+  "previous_unit_sha256": "266fd656416cdfb9a3b5df7d84d2a1273a40a3019ac44040140565819dc1fb80",
+  "verified_live_unit_sha256": "d6cb1950689cf3b8c76366fa1825318570ad41968658cd90015d077942f69a95",
+  "qwen4_deployed_manifest_sha256": "acd630850f8a06bed98329c423a1a2dd0eb9ddc5bdaa5bfc7d5c421cede042d4",
+  "retained_release": "edit-preview-814e174060312947",
+  "tier_path": "/mnt/ai-nvme/llm/qwen/snapshots/qwen4/edit-preview-814e174060312947",
+  "hashes": {
+    "radiance": "a6932808c2e9d8e488ff9879eb4e31086fb8fe01c1c67d48a41b24e5443a977c",
+    "libr4d.so": "7f5ab9b8d246f010f77f9eeda5918a38aee0126c673237da5f9e52d880213d3c",
+    "qwen4exp_fp8.so": "d18b96dea80b239ec37f3440b4d184ff7fc81b6cd01bec7e6175395604bbfacd",
+    "radiance.yaml": "d09e34417aa8e1603be7be6b5d4afdc593aac9533dcfb8305fa5399a88aa76f3",
+    "../edit-preview-814e174060312947/radiance": "814e174060312947e9c457c6c0ca4f586b321e83d3e2aa58266a4aa22e73b680"
+  },
+  "server_tests": 233,
+  "pi_build": "1.8.0-fork1.4.38-1",
+  "synthetic_tool_stream": {
+    "chunks": {
+      "steps": 50,
+      "options": 11,
+      "files": 9
+    },
+    "first_preview_seconds_and_argument_offset": {
+      "steps": [
+        0.516,
+        135
+      ],
+      "options": [
+        1.215,
+        652
+      ],
+      "files": [
+        1.416,
+        751
+      ]
+    },
+    "bytes": 828,
+    "seconds": 1.542
+  },
+  "packaged_pi_replay": {
+    "distinct_renderings": {
+      "steps": 46,
+      "options": 10,
+      "files": 9
+    },
+    "steps": 8
+  },
+  "task_plan_schema_stream": {
+    "chunks": {
+      "steps": 68,
+      "relevantFiles": 8,
+      "constraints": 10,
+      "notes": 9
+    },
+    "first_preview_seconds_and_argument_offset": {
+      "steps": [
+        1.763,
+        133
+      ],
+      "relevantFiles": [
+        2.71,
+        822
+      ],
+      "constraints": [
+        2.868,
+        908
+      ],
+      "notes": [
+        3.052,
+        987
+      ]
+    },
+    "bytes": 1067,
+    "seconds": 3.184
+  },
+  "task_plan_schema_replay": {
+    "distinct_renderings": {
+      "steps": 64,
+      "relevantFiles": 8,
+      "constraints": 8,
+      "notes": 8
+    },
+    "steps": 8
+  }
+}

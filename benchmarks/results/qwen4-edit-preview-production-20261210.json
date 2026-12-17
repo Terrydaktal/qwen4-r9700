@@ -1,0 +1,48 @@
+{
+  "verified_at": "2026-12-10T15:53:51+00:00",
+  "release": "edit-preview-814e174060312947",
+  "retained_release": "screenshot-prefix-07c52e5934751c3d",
+  "tier_path": "/mnt/ai-nvme/qwen/qwen4-snapshots-edit-preview-814e174060312947",
+  "remote_rollback_unit": "/home/lewis/.local/share/qwen-r9700/qwen4-radiance/releases/edit-preview-814e174060312947/qwen4-radiance.service.rollback",
+  "remote_rollback_backend_profile": "/home/lewis/.local/share/qwen-r9700/qwen4-radiance/releases/edit-preview-814e174060312947/backend-lifecycle.json.rollback",
+  "verified_live_unit_sha256": "fe3c11ba6b8a54a9ccc04521229d93d9858fb60f1b0fe4e22de952cd1879150a",
+  "hashes": {
+    "radiance": "814e174060312947e9c457c6c0ca4f586b321e83d3e2aa58266a4aa22e73b680",
+    "libr4d.so": "7f5ab9b8d246f010f77f9eeda5918a38aee0126c673237da5f9e52d880213d3c",
+    "qwen4exp_fp8.so": "d18b96dea80b239ec37f3440b4d184ff7fc81b6cd01bec7e6175395604bbfacd",
+    "radiance.yaml": "d09e34417aa8e1603be7be6b5d4afdc593aac9533dcfb8305fa5399a88aa76f3"
+  },
+  "live_service": {
+    "InvocationID": "1a31f5ea04fd4975bf756802afb3dd48",
+    "WorkingDirectory": "/home/lewis/.local/share/qwen-r9700/qwen4-radiance/releases/edit-preview-814e174060312947",
+    "health": "ok"
+  },
+  "launcher": {
+    "ready": true,
+    "method": "Coherence Qwen4 desktop launcher --backend-connection --reuse-existing",
+    "exit_code": 0
+  },
+  "edit_wire_probe": {
+    "preview_frames": 78,
+    "preview_bytes_before_canonical": 2767,
+    "preview_ms": 509,
+    "canonical_ms": 1526,
+    "canonical_sha256": "591c9d0a8f05a3ef2888c70d5d7177d23d221c49da16eb8d65c4f777ce375dac",
+    "lines": 42
+  },
+  "desktop_terminal_probe": {
+    "live": true,
+    "release": "footer-085fc1ef77d38e58",
+    "upstream_calls": 1,
+    "edit_preview_frames": 78,
+    "multiline_card_visible_ms": 630,
+    "first_canonical_code_ms": 1612,
+    "card_seen_before_upstream_canonical_arrival": true,
+    "first_code_rows_observed": 3,
+    "indent_spaces": 4,
+    "file_still_original_with_preview": true,
+    "final_text_lines": 42,
+    "final_file_matches_canonical": true,
+    "file_sha256": "591c9d0a8f05a3ef2888c70d5d7177d23d221c49da16eb8d65c4f777ce375dac"
+  }
+}

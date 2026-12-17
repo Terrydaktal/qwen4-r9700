@@ -1,0 +1,509 @@
+diff --git a/core/server/adapters.h b/core/server/adapters.h
+--- a/core/server/adapters.h
++++ b/core/server/adapters.h
+@@ -521,6 +521,8 @@
+     }
+ 
+ private:
++    void enable_argument_preview() override { s_->enable_argument_preview(); }
++
+     void move_out(std::vector<ReplyDelta>* out) {
+         if (!out) return;
+         for (ReplyEvent& e : ev_) {
+@@ -531,9 +533,12 @@
+             case ReplyEvent::CallBegin: d.kind = ReplyDelta::CallBegin; break;
+             case ReplyEvent::CallArgs:  d.kind = ReplyDelta::CallArgs;  break;
+             case ReplyEvent::CallEnd:   d.kind = ReplyDelta::CallEnd;   break;
++            case ReplyEvent::CallArgumentPreview: d.kind = ReplyDelta::CallArgumentPreview; break;
+             }
+             d.call = e.call;
+             d.text = std::move(e.text);
++            d.reset = e.reset;
++            d.field = std::move(e.field);
+             out->push_back(std::move(d));
+         }
+         ev_.clear();
+diff --git a/core/server/iface.h b/core/server/iface.h
+--- a/core/server/iface.h
++++ b/core/server/iface.h
+@@ -452,10 +452,13 @@
+         CallBegin,   /* text: the function name; `call` is the new call's index */
+         CallArgs,    /* text: an arguments delta for call `call` */
+         CallEnd,     /* call `call` is closed */
++        CallArgumentPreview, /* provisional JSON field bytes, or empty to clear */
+     };
+     Kind        kind = Content;
+     uint32_t    call = 0;
+     std::string text;
++    bool        reset = false; /* the first preview delta for this field */
++    std::string field = {};   /* only for CallArgumentPreview */
+ };
+ 
+ /* One choice's reply, read once, in order, as it is generated. feed() appends generated text and
+@@ -466,6 +469,7 @@
+     virtual ~IReplyReader() = default;
+     virtual void feed(std::string_view text, std::vector<ReplyDelta>* out) = 0;
+     virtual void finish(std::vector<ReplyDelta>* out) = 0;
++    virtual void enable_argument_preview() {}
+     /* The whole reply, once finish() has run. */
+     virtual ParsedMessage message() const = 0;
+     /* After finish(): the content with an open last call (ParsedMessage::open_call) restored as
+diff --git a/core/server/oai.cpp b/core/server/oai.cpp
+--- a/core/server/oai.cpp
++++ b/core/server/oai.cpp
+@@ -4,6 +4,7 @@
+ #include "rad_internal.h"
+ #include "mm/processor.h"
+ #include "server/nemotron35.h"
++#include "text/tokenizer.h"
+ 
+ #include "util/json.h"
+ #include "util/rowpool.h"
+@@ -3239,7 +3240,8 @@
+ 
+ /* OpenAI's completion object of type `object` around `choices`, as JSON text. */
+ static std::string completion_object(const OaiRequest& r, const char* object, json choices,
+-                                     const UsageOut& u, const TimingsOut& t) {
++                                     const UsageOut& u, const TimingsOut& t,
++                                     const json* argument_preview = nullptr) {
+     json o;
+     o["id"] = r.id;
+     o["object"] = object;
+@@ -3248,6 +3250,7 @@
+     if (!r.system_fingerprint.empty()) o["system_fingerprint"] = r.system_fingerprint;
+     o["choices"] = std::move(choices);
+     o["usage"] = usage_json(u);
++    if (argument_preview) o["usage"]["qwen_tool_argument_previews"] = json::array({*argument_preview});
+     if (t.valid) o["timings"] = timings_json(t);
+     return o.dump();
+ }
+@@ -3266,6 +3269,12 @@
+     return usage_chunk(r, u, t, "chat.completion.chunk");
+ }
+ 
++std::string chat_argument_preview_chunk(const OaiRequest& r, const UsageOut& u, const json& row) {
++    json choice = {{"index", 0}, {"delta", json::object()}, {"finish_reason", nullptr}};
++    return sse_event(completion_object(r, "chat.completion.chunk",
++                                       json::array({choice}), u, TimingsOut(), &row));
++}
++
+ std::string prefill_usage_chunk(const OaiRequest& r, const UsageOut& u) {
+     const json role = {{"index", 0}, {"delta", {{"role", "assistant"}, {"content", nullptr}}},
+                        {"finish_reason", nullptr}};
+@@ -3718,6 +3727,8 @@
+         return true;
+     case ReplyDelta::CallEnd:
+         return true;
++    case ReplyDelta::CallArgumentPreview:
++        return false;
+     }
+     return false;
+ }
+@@ -3876,6 +3887,25 @@
+ std::string ChatDeltaStream::emit(const std::vector<ReplyDelta>& ev) {
+     std::string out;
+     for (const ReplyDelta& d : ev) {
++        if (d.kind == ReplyDelta::CallArgumentPreview) {
++            if (d.call >= last_.tool_calls.size() || d.call >= 128) continue;
++            const std::string& name = last_.tool_calls[d.call].name;
++            if (d.text.empty()) {
++                argument_previews_.push_back({{"index", d.call}, {"name", name}, {"text", ""}});
++                continue;
++            }
++            // Split exceptional batches into chunks below the client's limit, on UTF-8 boundaries.
++            for (size_t at = 0; at < d.text.size();) {
++                size_t end = std::min(at + 32 * 1024, d.text.size());
++                while (end < d.text.size() && ((unsigned char)d.text[end] & 0xc0) == 0x80)
++                    --end;
++                argument_previews_.push_back({{"index", d.call}, {"name", name}, {"field", d.field}, {"format", "json"},
++                    {"delta", utf8_sanitize(std::string_view(d.text).substr(at, end - at))},
++                    {"reset", d.reset && at == 0}});
++                at = end;
++            }
++            continue;
++        }
+         if (!absorb(d) || d.kind == ReplyDelta::CallEnd) continue;
+         /* The functions API has one call; any further call is not sent. */
+         if (legacy_ && (d.kind == ReplyDelta::CallBegin || d.kind == ReplyDelta::CallArgs) &&
+@@ -3928,6 +3958,7 @@
+             out += "}}]}";
+             break;
+         case ReplyDelta::CallEnd:
++        case ReplyDelta::CallArgumentPreview:
+             break;
+         }
+         delta_close(out);
+diff --git a/core/server/oai.h b/core/server/oai.h
+--- a/core/server/oai.h
++++ b/core/server/oai.h
+@@ -20,6 +20,7 @@
+ #include <map>
+ #include <memory>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ namespace rad {
+@@ -555,6 +556,7 @@
+                              const TimingsOut& t = TimingsOut());
+ std::string chat_usage_chunk(const OaiRequest& r, const UsageOut& u,
+                              const TimingsOut& t = TimingsOut());
++std::string chat_argument_preview_chunk(const OaiRequest& r, const UsageOut& u, const json& row);
+ /* The `timings` object, for a stream's final chunks. */
+ json timings_json(const TimingsOut& t);
+ 
+@@ -618,6 +620,7 @@
+     /* Generated token ids for the next chunk written (`token_ids`, OaiRequest::return_tokens),
+      * for the shapes that carry them; the others drop them. */
+     virtual void add_token_ids(const int32_t*, size_t) {}
++    virtual std::vector<json> take_argument_previews() { return {}; }
+ 
+ protected:
+     /* The bytes for the increments one push completed. Each emitter folds every increment into
+@@ -668,7 +671,11 @@
+ class ChatDeltaStream final : public ReplyStream {
+ public:
+     ChatDeltaStream(const OaiRequest& r, int index, const IReplyParser* parser)
+-        : ReplyStream(r, index, parser), legacy_(r.legacy_functions) {}
++        : ReplyStream(r, index, parser), legacy_(r.legacy_functions) {
++        if (r.include_usage && r.n_choices() == 1 && !legacy_ && parser && reader_ &&
++            parser->qwen_block_format().has_value())
++            reader_->enable_argument_preview();
++    }
+     std::string first_chunk() override;
+     std::string started() override;
+     std::string final_chunk(Finish f, const TimingsOut& t, const UsageOut& u) override;
+@@ -681,6 +688,7 @@
+     void add_logprobs(const std::string& elems) override;
+     /* `token_ids` on the next chunk out; they wait for a chunk as the logprobs do. */
+     void add_token_ids(const int32_t* ids, size_t n) override;
++    std::vector<json> take_argument_previews() override { return std::exchange(argument_previews_, {}); }
+ 
+ private:
+     std::string emit(const std::vector<ReplyDelta>& ev) override;
+@@ -698,6 +706,7 @@
+     std::string head_;     /* `data: {...,"choices":[{"index":N,"delta":`, built on first use */
+     std::string timings_;  /* `"timings":{...}` for every delta chunk, or "" */
+     bool        legacy_;   /* OaiRequest::legacy_functions */
++    std::vector<json> argument_previews_;
+ };
+ 
+ /* Anthropic's events: message_start once the first token exists (started); each content block
+diff --git a/core/server/oai_anthropic.cpp b/core/server/oai_anthropic.cpp
+--- a/core/server/oai_anthropic.cpp
++++ b/core/server/oai_anthropic.cpp
+@@ -838,6 +838,8 @@
+         case ReplyDelta::CallEnd:
+             close(out);
+             break;
++        case ReplyDelta::CallArgumentPreview:
++            break;
+         }
+     }
+     return out;
+diff --git a/core/server/oai_responses.cpp b/core/server/oai_responses.cpp
+--- a/core/server/oai_responses.cpp
++++ b/core/server/oai_responses.cpp
+@@ -532,6 +532,8 @@
+         case ReplyDelta::CallEnd:
+             close(out);
+             break;
++        case ReplyDelta::CallArgumentPreview:
++            break;
+         }
+     }
+     return out;
+diff --git a/core/server/server.cpp b/core/server/server.cpp
+--- a/core/server/server.cpp
++++ b/core/server/server.cpp
+@@ -1789,6 +1789,13 @@
+                 }
+                 out += g.delta->push(std::string_view(g.text).substr(g.emitted, safe - g.emitted),
+                                      g.closed);
++                auto previews = g.delta->take_argument_previews();
++                if (!previews.empty() && !complete) {
++                    UsageOut u = usage_of(st->r, st->gens);
++                    u.reasoning = -1;
++                    for (const json& row : previews)
++                        out += chat_argument_preview_chunk(st->r, u, row);
++                }
+             } else if (st->r.shape == ApiShape::LlamaNative) {
+                 /* llama-server's native chunk: the new text, the ids that made it, the counts. */
+                 if (safe > g.emitted || g.tokens.size() > g.tokens_sent || lp_n) {
+diff --git a/core/text/chatparse.cpp b/core/text/chatparse.cpp
+--- a/core/text/chatparse.cpp
++++ b/core/text/chatparse.cpp
+@@ -1407,6 +1407,10 @@
+     JsonScan    js;
+     std::string vheld;
+     size_t      vs_pos = 0;
++    bool        argument_previews = false;
++    std::string preview_field;
++    bool        argument_preview_started = false;
++    size_t      argument_preview_sent = 0;
+     bool        fenced = false;
+     /* Channel-scoped protocols (Muse): with tools on, a trailing `to=NAME<|message|>` while
+      * reasoning streams is the handoff to a tool call, not reasoning text. The reasoning's
+@@ -1463,7 +1467,7 @@
+ 
+     /* ------------------------------------------------------------ output channels */
+ 
+-    void event(ReplyEvent::Kind k, uint32_t call, std::string_view text) {
++    void event(ReplyEvent::Kind k, uint32_t call, std::string_view text, bool reset = false) {
+         if (!out) return;
+         if ((k == ReplyEvent::Reasoning || k == ReplyEvent::Content || k == ReplyEvent::CallArgs) &&
+             !out->empty() && out->back().kind == k && out->back().call == call) {
+@@ -1474,6 +1478,8 @@
+         e.kind = k;
+         e.call = call;
+         e.text.assign(text);
++        e.reset = reset;
++        if (k == ReplyEvent::CallArgumentPreview) e.field = preview_field;
+         out->push_back(std::move(e));
+     }
+ 
+@@ -2284,12 +2290,17 @@
+         key += ':';
+         args_out(key);
+         ++argc;
++        // The field name is resolved before name.clear(). Only typed, declared
++        // arguments can emit display fragments. The canonical parser is unchanged.
++        if (argument_previews && param && param->typed) preview_field.assign(nm);
++        else preview_field.clear();
+         name.clear();
+         /* With typed tags the reply's own tag says JSON or string, for any name; else the
+          * declared schema does. */
+         if (F.f.typed_tags() ? json_tag : (param && param->typed)) {
+             js.reset();
+             vheld.clear();
++            vs_pos = 0;
+             st = St::ValJson;
+         } else {
+             start_text_value(ValueOut::String);
+@@ -2333,6 +2344,37 @@
+         st = St::ValText;
+     }
+ 
++    /* The JSON parser owns vheld and the canonical value. Send only newly validated bytes for
++     * display, with the partial delimiter and incomplete UTF-8 sequence held back. */
++    void publish_argument_preview() {
++        if (preview_field.empty() || !out || (st != St::ValJson && st != St::ValJsonEnd)) return;
++        const size_t size = vheld.size() - vs_pos;
++        if (!argument_preview_started) {
++            while (argument_preview_sent < size && is_blank((unsigned char)vheld[argument_preview_sent]))
++                ++argument_preview_sent;
++            if (argument_preview_sent == size) return;
++            if (vheld[argument_preview_sent] != '[' && vheld[argument_preview_sent] != '{') {
++                preview_field.clear();
++                return;
++            }
++        }
++        const size_t end = size - (vs_pos ? 0 : utf8_tail(vheld, argument_preview_sent));
++        if (end <= argument_preview_sent) return;
++        event(ReplyEvent::CallArgumentPreview, (uint32_t)msg.calls.size() - 1,
++              std::string_view(vheld).substr(argument_preview_sent, end - argument_preview_sent),
++              !argument_preview_started);
++        argument_preview_sent = end;
++        argument_preview_started = true;
++    }
++
++    void clear_argument_preview() {
++        if (argument_preview_started)
++            event(ReplyEvent::CallArgumentPreview, (uint32_t)msg.calls.size() - 1, {});
++        preview_field.clear();
++        argument_preview_started = false;
++        argument_preview_sent = 0;
++    }
++
+     /* A JSON-typed value that parsed and then met its suffix: the JSON text and the whitespace
+      * after it. A client's JSON parser is slightly stricter than JsonScan's reading of the
+      * grammar's JSON (a number past a double's range such as `1e400`, an unpaired UTF-16
+@@ -2663,6 +2705,7 @@
+                 const JsonScan::Res r = js.push(c);
+                 if (r == JsonScan::More) { vheld.push_back((char)c); continue; }
+                 if (r == JsonScan::Fail) {
++                    clear_argument_preview();
+                     /* Not JSON: the argument is its text, read again from its first byte. */
+                     vheld.push_back((char)c);
+                     start_text_value(ValueOut::Raw);
+@@ -2684,6 +2727,7 @@
+             if (c == vs[vs_pos]) {
+                 if (++vs_pos == vs.size()) {
+                     json_value_done(std::string_view(vheld).substr(0, vheld.size() - vs.size()));
++                    clear_argument_preview();
+                     vheld.clear();
+                     st = St::Body;
+                 }
+@@ -2691,6 +2735,7 @@
+             }
+             /* JSON followed by something else: the grammar reads the argument as text, all of
+              * it, from its first byte. */
++            clear_argument_preview();
+             start_text_value(ValueOut::String);
+             read_again(vheld);
+             vheld.clear();
+@@ -3957,9 +4002,12 @@
+         else m.feed(bytes);
+     }
+     if (m.cur >= 0) m.publish(m.cur, false);
++    m.publish_argument_preview();
+     m.out = nullptr;
+ }
+ 
++void ReplyStream::enable_argument_preview() { impl_->argument_previews = true; }
++
+ void ReplyStream::finish(std::vector<ReplyEvent>* out) {
+     Impl& m = *impl_;
+     if (m.finished) return;
+@@ -3969,6 +4017,7 @@
+     } else {
+         m.feed_tail();
+         if (m.fr_on) m.frame_finish();
++        m.clear_argument_preview();
+         m.finish_all();
+     }
+     m.finished = true;
+diff --git a/core/text/chatparse.h b/core/text/chatparse.h
+--- a/core/text/chatparse.h
++++ b/core/text/chatparse.h
+@@ -70,10 +70,13 @@
+         CallBegin,   /* text: the function name; `call` is the new call's index */
+         CallArgs,    /* text: an arguments delta for call `call` */
+         CallEnd,     /* call `call` closed */
++        CallArgumentPreview, /* provisional JSON field bytes, or empty to clear */
+     };
+     Kind        kind = Content;
+     uint32_t    call = 0;
+     std::string text;
++    bool        reset = false; /* the first preview delta for this field */
++    std::string field = {};   /* only for CallArgumentPreview */
+ };
+ 
+ struct ReplyCall {
+@@ -185,6 +188,7 @@
+ 
+     /* Append bytes. The increments they complete are appended to *out (which may be null). */
+     void feed(std::string_view bytes, std::vector<ReplyEvent>* out);
++    void enable_argument_preview();
+     /* The reply is complete. Whatever was held is resolved and emitted. Idempotent. */
+     void finish(std::vector<ReplyEvent>* out);
+ 
+diff --git a/tests/legacy/chatdiff.cpp b/tests/legacy/chatdiff.cpp
+--- a/tests/legacy/chatdiff.cpp
++++ b/tests/legacy/chatdiff.cpp
+@@ -295,6 +295,8 @@
+                     return std::string(where) + ": a call closed that the answer leaves open";
+                 got.calls[e.call].closed = true;
+                 break;
++            case ReplyEvent::CallArgumentPreview:
++                return std::string(where) + ": an ordinary parser emitted an edit preview";
+             }
+         }
+         ev.clear();
+diff --git a/tests/server_test.cpp b/tests/server_test.cpp
+--- a/tests/server_test.cpp
++++ b/tests/server_test.cpp
+@@ -2126,6 +2126,103 @@
+     run(true);
+ }
+ 
++static void check_structured_preview(const std::string& tool, const std::string& field,
++                                     const std::string& type, const std::string& start,
++                                     const std::string& tail) {
++    json tools = json::parse(R"([{"type":"function","function":{"name":"edit_file",
++        "parameters":{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array"}},
++                      "required":["path","edits"]}}}])");
++    auto& fn = tools[0]["function"];
++    fn["name"] = tool;
++    auto& params = fn["parameters"];
++    params["properties"].erase("edits");
++    params["properties"][field] = json{{"type", type}};
++    params["required"][1] = field;
++    Fixture f;
++    f.tmpl.real_parser = qwen_reply_parser(tools);
++    REQUIRE(f.tmpl.real_parser != nullptr);
++    const std::string body = R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":2000,
++        "stream":true,"stream_options":{"include_usage":true},"tools":)" + tools.dump() + "}";
++    f.sched.manual = true;
++    HttpResponse response = chat_post(f, body);
++    f.sched.manual = false;
++    REQUIRE(response.streaming());
++    const size_t id = f.sched.seen.size() - 1;
++    const auto push = [&](std::string_view text) {
++        for (unsigned char c : text) CHECK(f.sched.sink(id)->push(c, nullptr));
++    };
++    std::string chunk, preview, arguments, name;
++    bool cleared = false;
++    const auto observe = [&](const std::string& wire) {
++        for (const std::string& payload : parse_sse_ok(wire)) {
++            if (payload == "[DONE]") continue;
++            const json event = json::parse(payload);
++            if (event["choices"].empty()) continue;
++            const auto& choice = event["choices"][0];
++            const auto& delta = choice["delta"];
++            if (delta.contains("tool_calls")) {
++                const auto& call = delta["tool_calls"][0]["function"];
++                if (call.contains("name")) name = call["name"].get<std::string>();
++                arguments += call["arguments"].get<std::string>();
++            }
++            if (!event.contains("usage") || !event["usage"].contains("qwen_tool_argument_previews"))
++                continue;
++            CHECK(choice["finish_reason"].is_null());
++            CHECK(delta.empty());
++            CHECK_EQ(choice["index"].get<int>(), 0);
++            CHECK(event["usage"]["completion_tokens"].get<int>() > 0);
++            const auto& row = event["usage"]["qwen_tool_argument_previews"][0];
++            CHECK_EQ(row["index"].get<int>(), 0);
++            CHECK_EQ(row["name"].get<std::string>(), name);
++            if (row.contains("text")) {
++                CHECK(row["text"].get<std::string>().empty());
++                cleared = true;
++            } else {
++                CHECK_EQ(row["field"].get<std::string>(), field);
++                CHECK_EQ(row["format"].get<std::string>(), std::string("json"));
++                CHECK_EQ(row["reset"].get<bool>(), preview.empty());
++                preview += row["delta"].get<std::string>();
++            }
++        }
++    };
++    CHECK(response.next(chunk));
++    const std::string opening = "\n</think>\n<tool_call>\n<function=" + tool + ">\n"
++                                "<parameter=path>\nfile.txt\n</parameter>\n<parameter=" + field + ">\n";
++    const std::string first = start + std::string(600, 'x');
++    push(opening + first);
++    CHECK(response.next(chunk));
++    observe(chunk);
++    CHECK_EQ(preview, first);
++    CHECK(!has(arguments, "before"));
++    CHECK(!cleared);
++
++    push(tail);
++    CHECK(response.next(chunk));
++    observe(chunk);
++    CHECK_EQ(preview, first + tail);
++    CHECK(!has(arguments, "before"));
++
++    push("\n</parameter>\n</function>\n</tool_call>\n");
++    CHECK(response.next(chunk));
++    observe(chunk);
++    CHECK(cleared);
++    f.sched.finish(id, Finish::Stop);
++    observe(drain(response));
++    CHECK(json::parse(arguments) == json({{"path", "file.txt"}, {field, json::parse(preview)}}));
++}
++
++TEST(qwen_edit_argument_preview_streams_before_the_canonical_array) {
++    check_structured_preview("edit_file", "edits", "array",
++                             R"([{"oldText":"before","newText":")", R"(café\nend"}])");
++}
++
++TEST(qwen_structured_previews_support_task_plans_and_arbitrary_tools) {
++    check_structured_preview("manage_task_plan", "steps", "array",
++                             R"([{"title":"before","notes":[")", R"(café\nend"]}])");
++    check_structured_preview("custom_tool", "filters", "object",
++                             R"({"before":{"names":[")", R"(café\nend"]}})");
++}
++
+ TEST(qwen4_chat_continuation_uses_generated_ids_at_actual_admission) {
+     struct MergeTokenizer : FakeTokenizer {
+         enum : int32_t { merged = 256, newline = 198, user = 846, start = 248045, end = 248046 };

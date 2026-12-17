@@ -1,0 +1,21 @@
+{
+  "verified_at": "2026-12-13T04:42:34Z",
+  "release": "mixed-prefill-e373b946801bf32e",
+  "retained_release": "edit-preview-814e174060312947",
+  "tier_path": "/mnt/ai-nvme/qwen/qwen4-snapshots-edit-preview-814e174060312947",
+  "snapshot_reference": "../edit-preview-814e174060312947/radiance",
+  "verified_live_unit_sha256": "2bd8c9dd7a1bd6e2058f30e27b3487f7159a8885cc650cb36cc500d8f10cdb3d",
+  "remote_rollback_unit": "/home/lewis/.local/share/qwen-r9700/qwen4-radiance/releases/mixed-prefill-e373b946801bf32e/qwen4-radiance.service.rollback",
+  "hashes": {
+    "radiance": "e373b946801bf32e367d786f3b6be148655ed09908bbe3348a11b03eae45b06a",
+    "libr4d.so": "7f5ab9b8d246f010f77f9eeda5918a38aee0126c673237da5f9e52d880213d3c",
+    "qwen4exp_fp8.so": "d18b96dea80b239ec37f3440b4d184ff7fc81b6cd01bec7e6175395604bbfacd",
+    "radiance.yaml": "d09e34417aa8e1603be7be6b5d4afdc593aac9533dcfb8305fa5399a88aa76f3",
+    "../edit-preview-814e174060312947/radiance": "814e174060312947e9c457c6c0ca4f586b321e83d3e2aa58266a4aa22e73b680"
+  },
+  "synthetic_mixed_prefill": {
+    "tool_tokens_including_shared": 1092,
+    "message_tokens": 7,
+    "prompt_prefill_ms": 260.531721
+  }
+}
