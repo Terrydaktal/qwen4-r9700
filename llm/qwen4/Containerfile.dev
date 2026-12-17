@@ -1,0 +1,12 @@
+FROM localhost/radiance-ffmpeg:8.1.3 AS ffmpeg
+FROM docker.io/rocm/dev-ubuntu-24.04@sha256:5ed1362ea542a928651e4c710b44024ebe98870f74159cb70f0265aec8ef0abe
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      cmake ninja-build pkg-config g++-14 gawk libdav1d7 libwebp7 libopenh264-7 libopenblas-dev ccache \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=ffmpeg /opt/ffmpeg /opt/ffmpeg
+RUN echo /opt/ffmpeg/lib > /etc/ld.so.conf.d/ffmpeg.conf \
+ && echo /opt/rocm/lib > /etc/ld.so.conf.d/rocm.conf && ldconfig
+ENV ROCM_PATH=/opt/rocm HIP_PATH=/opt/rocm CC=gcc-14 CXX=g++-14 \
+    PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig
+WORKDIR /workspace

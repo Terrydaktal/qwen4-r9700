@@ -1,0 +1,19 @@
+{
+  "gpu-headroom-mib": 768,
+  "load-timeout": "300s",
+  "model": "/models/qwen4-35b-a3b-uncensored-iq4r-v4-df2.rad",
+  "tp": 1,
+  "kv-cache-dtype": "i8",
+  "kv-resident": 262144,
+  "max-model-len": 1048576,
+  "draft-window": "adaptive",
+  "draft-fixed-greedy": true,
+  "prefix-cache-mib": 12500,
+  "checkpoint-slots": 16,
+  "checkpoint-draft-window-ram": true,
+  "checkpoint-response-end": true,
+  "prefix-cache-disk-dir": "/snapshots",
+  "prefix-cache-disk-gib": 32,
+  "prefix-cache-disk-ckpt-gib": 4,
+  "prefix-cache-disk-keep-free-gib": 24
+}

@@ -1,0 +1,6 @@
+function(rad_restrict_core_gpu_architectures)
+  if(TARGET rad_core)
+    set_target_properties(rad_core PROPERTIES HIP_ARCHITECTURES "${RAD_GPU_TARGETS}")
+  endif()
+endfunction()
+cmake_language(DEFER CALL rad_restrict_core_gpu_architectures)

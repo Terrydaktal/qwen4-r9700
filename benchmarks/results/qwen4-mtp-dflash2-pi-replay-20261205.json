@@ -1,0 +1,484 @@
+{
+  "method": {
+    "quick": "Arithmetic mean streamed decode tok/s, 40 requests per drafter, eight categories. Warmups excluded.",
+    "context": "Streamed decode tok/s, one request per condition and drafter, same seed.",
+    "private": "Reconstructed Pi requests, original predecessor before each session, two seeds, 4096 output-token cap, tools inert. Server decode tok/s excludes time to first token. First-pass measurements processed identically by each drafter. The repeated runs may have additional prefix cache hits. Private source content omitted.",
+    "quick_version": "BetterBench v0.6.0 Quick (single stream)",
+    "first": "After priming the actual saved predecessor, before replaying this input for the first time. The original tool result was used to build the following turn.",
+    "warm1": "Identical reconstructed request repeated after the first pass with seed 42.",
+    "warm2": "Identical reconstructed request repeated with seed 43.",
+    "pi_context": "Historical wire payloads were unavailable. Pi 0.84.2 and installed schemas reconstructed all three scored requests with 3,662 more input tokens than historical usage.",
+    "units": "rate and source_rate are generated tokens/s; ttft and wall are client elapsed seconds; ttft_ms is milliseconds. Native rates exclude prefill.",
+    "timing_caveat": "Output lengths and finish reasons can differ even under paired seeds; no quality scoring was performed."
+  },
+  "arms": {
+    "mtp": {
+      "quick_mean": 219.7135518205477,
+      "quick_median": 224.16137354804096,
+      "quick_category_mean": {
+        "chat": 194.50139366607613,
+        "code": 223.2845241848243,
+        "file_edit": 237.16996291809966,
+        "json": 239.2486626728318,
+        "math": 236.11657644082882,
+        "prose": 190.48107016370963,
+        "reasoning": 209.10858706031138,
+        "summarization": 227.79763745769986
+      },
+      "context": {
+        "file_edit_short": {
+          "decode_tps": 224.32094883821284,
+          "prompt_tokens": 106,
+          "completion_tokens": 500,
+          "ttft_ms": 39.00649497518316
+        },
+        "file_edit_long": {
+          "decode_tps": 194.88092671215202,
+          "prompt_tokens": 275416,
+          "completion_tokens": 500,
+          "ttft_ms": 31136.963660013862
+        },
+        "reasoning_short": {
+          "decode_tps": 180.91493152677123,
+          "prompt_tokens": 93,
+          "completion_tokens": 600,
+          "ttft_ms": 40.84288299782202
+        },
+        "reasoning_long": {
+          "decode_tps": 177.63193162224422,
+          "prompt_tokens": 275403,
+          "completion_tokens": 600,
+          "ttft_ms": 743.4795670269523
+        }
+      },
+      "workload": {
+        "archive-tool": {
+          "median_warm_rate": 181.68241473054746,
+          "median_warm_ttft_s": 0.18454906449187547,
+          "median_warm_wall_s": 3.0946384054841474,
+          "warm_rate_range": [
+            179.78546563118226,
+            183.57936382991264
+          ],
+          "runs": {
+            "first": {
+              "prompt": 276918,
+              "cached": 276480,
+              "uncached": 438,
+              "output": 597,
+              "reasoning": 494,
+              "finish": "tool_calls",
+              "rate": 141.54050929130753,
+              "source_rate": 141.9616325124771,
+              "ttft": 0.1802803509926889,
+              "wall": 4.414418695989298,
+              "draft": 526,
+              "accepted": 333,
+              "decode_steps": 263.0,
+              "decode_step_seconds": 4.166475391000006,
+              "draft_declined_steps": 0.0
+            },
+            "warm1": {
+              "prompt": 276918,
+              "cached": 276480,
+              "uncached": 438,
+              "output": 597,
+              "reasoning": 494,
+              "finish": "tool_calls",
+              "rate": 183.57936382991264,
+              "source_rate": 184.31629535281837,
+              "ttft": 0.18740337598137558,
+              "wall": 3.458477124979254,
+              "draft": 526,
+              "accepted": 333,
+              "decode_steps": 263.0,
+              "decode_step_seconds": 3.253260189999992,
+              "draft_declined_steps": 0.0
+            },
+            "warm2": {
+              "prompt": 276918,
+              "cached": 276480,
+              "uncached": 438,
+              "output": 456,
+              "reasoning": 404,
+              "finish": "tool_calls",
+              "rate": 179.78546563118226,
+              "source_rate": 180.6845764615592,
+              "ttft": 0.18169475300237536,
+              "wall": 2.730799685989041,
+              "draft": 408,
+              "accepted": 251,
+              "decode_steps": 203.0,
+              "decode_step_seconds": 2.5086796100000015,
+              "draft_declined_steps": 0.0
+            }
+          }
+        },
+        "archive-answer": {
+          "median_warm_rate": 184.0067239744597,
+          "median_warm_ttft_s": 0.20863004300917964,
+          "median_warm_wall_s": 5.571977051498834,
+          "warm_rate_range": [
+            181.39585280112323,
+            186.6175951477962
+          ],
+          "runs": {
+            "first": {
+              "prompt": 277317,
+              "cached": 276480,
+              "uncached": 837,
+              "output": 1352,
+              "reasoning": 1207,
+              "finish": "stop",
+              "rate": 186.4438576397964,
+              "source_rate": 186.4514613631081,
+              "ttft": 0.21167027999763377,
+              "wall": 7.472494386980543,
+              "draft": 1216,
+              "accepted": 743,
+              "decode_steps": 609.0,
+              "decode_step_seconds": 7.249514868999995,
+              "draft_declined_steps": 0.0
+            },
+            "warm1": {
+              "prompt": 277317,
+              "cached": 276480,
+              "uncached": 837,
+              "output": 1352,
+              "reasoning": 1207,
+              "finish": "stop",
+              "rate": 186.6175951477962,
+              "source_rate": 186.62644199678198,
+              "ttft": 0.21139372800826095,
+              "wall": 7.4748854849895,
+              "draft": 1216,
+              "accepted": 743,
+              "decode_steps": 609.0,
+              "decode_step_seconds": 7.245243278000004,
+              "draft_declined_steps": 0.0
+            },
+            "warm2": {
+              "prompt": 277317,
+              "cached": 276480,
+              "uncached": 837,
+              "output": 626,
+              "reasoning": 490,
+              "finish": "stop",
+              "rate": 181.39585280112323,
+              "source_rate": 181.41811347601666,
+              "ttft": 0.20586635801009834,
+              "wall": 3.6690686180081684,
+              "draft": 566,
+              "accepted": 342,
+              "decode_steps": 284.0,
+              "decode_step_seconds": 3.481429707000018,
+              "draft_declined_steps": 0.0
+            }
+          }
+        },
+        "research-tool-turn": {
+          "median_warm_rate": 202.2306661254646,
+          "median_warm_ttft_s": 0.27838057751068845,
+          "median_warm_wall_s": 17.289910907507874,
+          "warm_rate_range": [
+            200.57310068694972,
+            203.8882315639795
+          ],
+          "runs": {
+            "first": {
+              "prompt": 273929,
+              "cached": 247808,
+              "uncached": 26121,
+              "output": 4096,
+              "reasoning": 3640,
+              "finish": "length",
+              "rate": 197.46030020207982,
+              "source_rate": 197.71401528877354,
+              "ttft": 3.9565424350148533,
+              "wall": 24.71785494100186,
+              "draft": 3372,
+              "accepted": 2410,
+              "decode_steps": 1685.0,
+              "decode_step_seconds": 20.673837109000004,
+              "draft_declined_steps": 0.0
+            },
+            "warm1": {
+              "prompt": 273929,
+              "cached": 272384,
+              "uncached": 1545,
+              "output": 3599,
+              "reasoning": 3081,
+              "finish": "tool_calls",
+              "rate": 200.57310068694972,
+              "source_rate": 200.71482864691512,
+              "ttft": 0.28056748301605694,
+              "wall": 18.235215403023176,
+              "draft": 2984,
+              "accepted": 2106,
+              "decode_steps": 1491.0,
+              "decode_step_seconds": 17.911294036000015,
+              "draft_declined_steps": 0.0
+            },
+            "warm2": {
+              "prompt": 273929,
+              "cached": 272384,
+              "uncached": 1545,
+              "output": 3274,
+              "reasoning": 2754,
+              "finish": "tool_calls",
+              "rate": 203.8882315639795,
+              "source_rate": 204.053940814385,
+              "ttft": 0.27619367200531997,
+              "wall": 16.344606411992572,
+              "draft": 2678,
+              "accepted": 1934,
+              "decode_steps": 1338.0,
+              "decode_step_seconds": 16.026031577999987,
+              "draft_declined_steps": 0.0
+            }
+          }
+        }
+      }
+    },
+    "dflash": {
+      "quick_mean": 285.0156481396369,
+      "quick_median": 287.4238834099275,
+      "quick_category_mean": {
+        "chat": 223.8298067083027,
+        "code": 287.9560342854137,
+        "file_edit": 299.5985378506045,
+        "json": 388.19973799269775,
+        "math": 354.73003217437,
+        "prose": 191.05355218548428,
+        "reasoning": 232.95736550951452,
+        "summarization": 301.8001184107078
+      },
+      "context": {
+        "file_edit_short": {
+          "decode_tps": 275.6531597194373,
+          "prompt_tokens": 106,
+          "completion_tokens": 500,
+          "ttft_ms": 39.431240991689265
+        },
+        "file_edit_long": {
+          "decode_tps": 254.39841917323977,
+          "prompt_tokens": 275416,
+          "completion_tokens": 500,
+          "ttft_ms": 30854.31952099316
+        },
+        "reasoning_short": {
+          "decode_tps": 219.10983869857017,
+          "prompt_tokens": 93,
+          "completion_tokens": 600,
+          "ttft_ms": 40.19167899969034
+        },
+        "reasoning_long": {
+          "decode_tps": 206.95160695216194,
+          "prompt_tokens": 275403,
+          "completion_tokens": 600,
+          "ttft_ms": 735.593390010763
+        }
+      },
+      "workload": {
+        "archive-tool": {
+          "median_warm_rate": 171.32131954879333,
+          "median_warm_ttft_s": 0.4582784719968913,
+          "median_warm_wall_s": 2.9263469200086547,
+          "warm_rate_range": [
+            166.53190716669917,
+            176.11073193088748
+          ],
+          "runs": {
+            "first": {
+              "prompt": 276918,
+              "cached": 274432,
+              "uncached": 2486,
+              "output": 214,
+              "reasoning": 162,
+              "finish": "tool_calls",
+              "rate": 120.03505984027815,
+              "source_rate": 121.06261210673794,
+              "ttft": 0.5194289489882067,
+              "wall": 2.314917286974378,
+              "draft": 375,
+              "accepted": 117,
+              "decode_steps": 96.0,
+              "decode_step_seconds": 1.7352561780000002,
+              "draft_declined_steps": 0.0
+            },
+            "warm1": {
+              "prompt": 276918,
+              "cached": 274432,
+              "uncached": 2486,
+              "output": 668,
+              "reasoning": 616,
+              "finish": "tool_calls",
+              "rate": 176.11073193088748,
+              "source_rate": 177.30087913580562,
+              "ttft": 0.4639503489888739,
+              "wall": 4.276080331008416,
+              "draft": 745,
+              "accepted": 366,
+              "decode_steps": 301.0,
+              "decode_step_seconds": 3.802184710000006,
+              "draft_declined_steps": 0.0
+            },
+            "warm2": {
+              "prompt": 276918,
+              "cached": 274432,
+              "uncached": 2486,
+              "output": 184,
+              "reasoning": 132,
+              "finish": "tool_calls",
+              "rate": 166.53190716669917,
+              "source_rate": 170.71364204606192,
+              "ttft": 0.45260659500490874,
+              "wall": 1.5766135090088937,
+              "draft": 321,
+              "accepted": 106,
+              "decode_steps": 77.0,
+              "decode_step_seconds": 1.115194864000017,
+              "draft_declined_steps": 0.0
+            }
+          }
+        },
+        "archive-answer": {
+          "median_warm_rate": 196.37421804692502,
+          "median_warm_ttft_s": 0.47368513949913904,
+          "median_warm_wall_s": 4.085278242520872,
+          "warm_rate_range": [
+            189.2192211581846,
+            203.5292149356654
+          ],
+          "runs": {
+            "first": {
+              "prompt": 277317,
+              "cached": 274432,
+              "uncached": 2885,
+              "output": 2434,
+              "reasoning": 2249,
+              "finish": "stop",
+              "rate": 208.87490519770728,
+              "source_rate": 208.88134315306598,
+              "ttft": 0.4666289580054581,
+              "wall": 12.130123922979692,
+              "draft": 3516,
+              "accepted": 1554,
+              "decode_steps": 878.0,
+              "decode_step_seconds": 11.628480313000011,
+              "draft_declined_steps": 0.0
+            },
+            "warm1": {
+              "prompt": 277317,
+              "cached": 274432,
+              "uncached": 2885,
+              "output": 688,
+              "reasoning": 517,
+              "finish": "stop",
+              "rate": 189.2192211581846,
+              "source_rate": 189.23325561302084,
+              "ttft": 0.4774125760013703,
+              "wall": 4.133676501020091,
+              "draft": 992,
+              "accepted": 411,
+              "decode_steps": 277.0,
+              "decode_step_seconds": 3.6468890120000026,
+              "draft_declined_steps": 0.0
+            },
+            "warm2": {
+              "prompt": 277317,
+              "cached": 274432,
+              "uncached": 2885,
+              "output": 722,
+              "reasoning": 669,
+              "finish": "tool_calls",
+              "rate": 203.5292149356654,
+              "source_rate": 204.30278548748572,
+              "ttft": 0.46995770299690776,
+              "wall": 4.0368799840216525,
+              "draft": 1286,
+              "accepted": 476,
+              "decode_steps": 245.0,
+              "decode_step_seconds": 3.556219705999979,
+              "draft_declined_steps": 0.0
+            }
+          }
+        },
+        "research-tool-turn": {
+          "median_warm_rate": 214.54463406055294,
+          "median_warm_ttft_s": 0.532068034997792,
+          "median_warm_wall_s": 18.05838788150868,
+          "warm_rate_range": [
+            209.5699895616249,
+            219.519278559481
+          ],
+          "runs": {
+            "first": {
+              "prompt": 273929,
+              "cached": 247808,
+              "uncached": 26121,
+              "output": 3284,
+              "reasoning": 2767,
+              "finish": "tool_calls",
+              "rate": 210.7480252798174,
+              "source_rate": 211.0557099361165,
+              "ttft": 3.8870291899947915,
+              "wall": 19.487277474981965,
+              "draft": 5529,
+              "accepted": 2194,
+              "decode_steps": 1088.0,
+              "decode_step_seconds": 15.517011345,
+              "draft_declined_steps": 0.0
+            },
+            "warm1": {
+              "prompt": 273929,
+              "cached": 270336,
+              "uncached": 3593,
+              "output": 4081,
+              "reasoning": 3541,
+              "finish": "tool_calls",
+              "rate": 219.519278559481,
+              "source_rate": 219.79289992679668,
+              "ttft": 0.5355573400156572,
+              "wall": 19.1384717420151,
+              "draft": 6619,
+              "accepted": 2736,
+              "decode_steps": 1343.0,
+              "decode_step_seconds": 18.563494497999997,
+              "draft_declined_steps": 0.0
+            },
+            "warm2": {
+              "prompt": 273929,
+              "cached": 270336,
+              "uncached": 3593,
+              "output": 3445,
+              "reasoning": 2916,
+              "finish": "tool_calls",
+              "rate": 209.5699895616249,
+              "source_rate": 209.86180917200014,
+              "ttft": 0.5285787299799267,
+              "wall": 16.97830402100226,
+              "draft": 5821,
+              "accepted": 2258,
+              "decode_steps": 1185.0,
+              "decode_step_seconds": 16.41233853,
+              "draft_declined_steps": 0.0
+            }
+          }
+        }
+      }
+    }
+  },
+  "measured_date": "2026-12-05",
+  "model": "Qwen4-35B-A3B, uncensored IQ4R v4, R9700, 1,048,576 configured context, concurrency 1",
+  "serving": {
+    "mtp": "native two-token MTP",
+    "dflash": "DFlash2 adaptive window",
+    "verified_vram_experts_gib": {
+      "mtp": 15.54,
+      "dflash": 15.16
+    },
+    "radiance_sha256": "f4f2cfa99dc396f5b52690037f260175fd2e871c25e146d0071b83baeff63762",
+    "restored_production_config_sha256": "242ca3c2d00366f3221c1beaaca7889b8b1152b8beee337e06f249acff4d0d3a"
+  }
+}
