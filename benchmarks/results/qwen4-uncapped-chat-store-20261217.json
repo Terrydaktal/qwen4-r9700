@@ -1,0 +1,65 @@
+{
+  "release": "chat-store-4fc1fd80ad16e9f6",
+  "qwen4_runtime": "/mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/chat-store-4fc1fd80ad16e9f6",
+  "qwen4_service": "/mnt/ai-nvme/llm/qwen/services/qwen4/releases/chat-store-4fc1fd80ad16e9f6",
+  "hashes": {
+    "radiance": "4fc1fd80ad16e9f6ebf3d96ed5116a30a7132813f04ab9e3900bd135e51b1574",
+    "libr4d.so": "7f5ab9b8d246f010f77f9eeda5918a38aee0126c673237da5f9e52d880213d3c",
+    "qwen4exp_fp8.so": "d18b96dea80b239ec37f3440b4d184ff7fc81b6cd01bec7e6175395604bbfacd",
+    "radiance.yaml": "d09e34417aa8e1603be7be6b5d4afdc593aac9533dcfb8305fa5399a88aa76f3",
+    "../edit-preview-814e174060312947/radiance": "814e174060312947e9c457c6c0ca4f586b321e83d3e2aa58266a4aa22e73b680",
+    "libsqlite3.so.0": "85265a9d4afca6f4b325ceb078b669c754fb881abed4cafe91ccebe9d625d975"
+  },
+  "verified_live_unit_sha256": "0acd42588f3ffcace795a7bdf4d373c7293a3eeeefab1aa640215d67cf28c1b9",
+  "qwen4_deployed_manifest_sha256": "6ec7c96d8942aeb87cbfd356006c2990fab50d9a16868b1c191f7e1899235e64",
+  "previous_unit_sha256": "30762a2f32eacfb777b2d1d015052ddd592a02c7e83d827220c1ee97108cb515",
+  "retained_release": "edit-preview-814e174060312947",
+  "tier_path": "/mnt/ai-nvme/llm/qwen/snapshots/qwen4/chat-snapshots-c802a6df3f681fc1",
+  "rollback_pool": "/mnt/ai-nvme/llm/qwen/snapshots/qwen4/edit-preview-814e174060312947",
+  "store_budget_gib": null,
+  "keep_free_gib": 24,
+  "build": {
+    "profile": "production",
+    "source_revision": "9daa52a91e309dd98982d2e9cb3209eae2bbc734",
+    "image": "e97f9da052d59a3e36958dfab4c6e2111372786810eaba317305884c8fba37c9",
+    "gpu_arch": "gfx1201",
+    "compiler": "AMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git d6f6cb691863e9258034ab48c1dfce21689d5606)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /opt/rocm/core-10.1/lib/llvm/bin\nConfiguration file: /opt/rocm/core-10.1/lib/llvm/bin/clang++.cfg",
+    "targets": [
+      "radiance",
+      "kvdisk_test"
+    ],
+    "plugin_runtime": "/mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/structured-previews-a6932808c2e9d8e4",
+    "binaries": {
+      "libr4d.so": "7f5ab9b8d246f010f77f9eeda5918a38aee0126c673237da5f9e52d880213d3c",
+      "libsqlite3.so.0": "85265a9d4afca6f4b325ceb078b669c754fb881abed4cafe91ccebe9d625d975",
+      "qwen4exp_fp8.so": "d18b96dea80b239ec37f3440b4d184ff7fc81b6cd01bec7e6175395604bbfacd",
+      "radiance": "4fc1fd80ad16e9f6ebf3d96ed5116a30a7132813f04ab9e3900bd135e51b1574"
+    },
+    "patches": {
+      "native.patch": "dd0f6b0148696e753e4a9c1d8edb711962b7979978a24cd20af81eb2797f4372",
+      "response-end-host.patch": "f4eac3729ad3bc5f04458c928ce12eb63997fda385588cd285ba36a8f6254839",
+      "response-end-kernels.patch": "fa13b1503546f23328468a9171fad770774875a2d326b8ee8405344d2322d90b",
+      "response-end-segmented-prefill.patch": "885446437df64460640f2c50c88d1da3ec4ae8f6d28fb95722e429f2c561ed00",
+      "response-end-long-prefill.patch": "777fcfbca33fd32c3eb1ef57d1a372959db91aae7c7303c9b1f05a5a82f2c987",
+      "foreground-cache-writeback.patch": "2326612700118c15f408451f5dd9219063278eac1ba967c4753c1ef4f741594c",
+      "image-cache-preview.patch": "94206a6df36d4d1c882047b6067b3296c4484c8ec17a262512408dd1245e7178",
+      "generated-token-continuation.patch": "0df32c6ddf82d441c16cb52771387307521b829f95daf9a4567374f7f917dfaa",
+      "request-ownership-and-admission.patch": "4c3f8171f2113ae9c173a46ee782d20bbd5c36b6378409ef2aaa217f9ef7af19",
+      "media-text-prefix-cache.patch": "dca8ca56b2df2dfd3c3bfa27f10baa4ebd017502c0917932720667796a822583",
+      "tool-image-prefill.patch": "845519f10cbf447f65ef8a425b280855b3de30cfb4c8fa72dc623aacf8846127",
+      "edit-argument-previews.patch": "fecd4c9a5ed7cc84bbde1a89dd4598f06ac1c42ed43f76da774cde94532ef2f5",
+      "chat-snapshots.patch": "5ce278f05d55be06e21bb110923c73d520ae798440c684e5101491a0f54e1ed5"
+    },
+    "patch_evidence": "verified against baseline",
+    "cmake_cache": "16c2dd85cf3fdb5e9e2757404b7913fd037a64ab695f87bb33c19070397c6717"
+  },
+  "deployment_id": "191eb9d78d5d6762bd8dd40726a3fdba7ec6f5f7dfe540b5a6a3e3f4d4995969",
+  "fingerprint": "bfa1a6e318627dd930bcda654b6a31253c656648a14ef5464772ccaf63b04f71",
+  "same_snapshot_file": true,
+  "unchanged_manifests": true,
+  "saved_tokens": [
+    2048,
+    53248,
+    186368
+  ]
+}

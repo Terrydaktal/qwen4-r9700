@@ -1,0 +1,1148 @@
+diff --git a/core/CMakeLists.txt b/core/CMakeLists.txt
+index 5b736ad..87b7aff 100644
+--- a/core/CMakeLists.txt
++++ b/core/CMakeLists.txt
+@@ -36,7 +36,7 @@ list(REMOVE_ITEM RAD_CORE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/util/simd.cpp
+                               ${CMAKE_CURRENT_SOURCE_DIR}/util/simd_kernels.cpp
+                               ${CMAKE_CURRENT_SOURCE_DIR}/util/json.cpp)
+ add_library(rad_core STATIC ${RAD_CORE_SRC})
+-target_link_libraries(rad_core PUBLIC rad_abi ${CMAKE_DL_LIBS} Threads::Threads)
++target_link_libraries(rad_core PUBLIC rad_abi ${CMAKE_DL_LIBS} Threads::Threads -l:libsqlite3.so.0 -l:libzstd.so.1)
+ 
+ add_library(rad_simd STATIC ${CMAKE_CURRENT_SOURCE_DIR}/util/simd.cpp)
+ target_include_directories(rad_simd PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
+diff --git a/core/engine.cpp b/core/engine.cpp
+index b71f5e1..c5daa92 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -49,6 +49,7 @@
+ #include <thread>
+ 
+ #include <sys/stat.h>
++#include <sys/statvfs.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+ 
+@@ -3161,7 +3162,7 @@ bool Engine::disk_fetch(const Request& req, const HitCap* cap) {
+     media_keys(req, &mm, cvec_salt_for(req.sp.use_control_vector));
+     PrefixCache::DiskFetchPlan plan;
+     pc.disk_fetch_plan(req.prompt, mm, &plan, cap);
+-    return plan.pending || issue_disk_fetch(req.id, plan);
++    return plan.pending || issue_disk_fetch(req.id, plan, req.session_label);
+ }
+ 
+ bool Engine::prefetch_session(const std::string& label) {
+@@ -3200,10 +3201,10 @@ void Engine::prefetch_idle() {
+         (plan.ckpt.valid() && lead.kv.free_checkpoint_slots() <= 1) ||
+         blocks * disk_->pitch(KJ_BLOCKS) + checkpoint_bytes > budget)
+         return;
+-    (void)issue_disk_fetch(0, plan);
++    (void)issue_disk_fetch(0, plan, label);
+ }
+ 
+-bool Engine::issue_disk_fetch(uint64_t request_id, const PrefixCache::DiskFetchPlan& plan) {
++bool Engine::issue_disk_fetch(uint64_t request_id, const PrefixCache::DiskFetchPlan& plan, const std::string& label) {
+     if (plan.blocks.empty() && !plan.ckpt.valid()) return false;
+     TierPump& P = *pump_;
+     Rank& lead = *ranks_[0];
+@@ -3252,7 +3253,7 @@ bool Engine::issue_disk_fetch(uint64_t request_id, const PrefixCache::DiskFetchP
+         reads.push_back(r);
+     }
+     std::shared_ptr<const DiskTier::ReadProgress> progress;
+-    const uint64_t id = disk_->fetch(std::move(reads), &progress);
++    const uint64_t id = disk_->fetch(std::move(reads), &progress, label);
+     if (request_id) P.fetch_of_req[request_id] = id;
+     P.fetch_progress.emplace(id, TierPump::Fetch{request_id, std::move(progress)});
+     RAD_DEBUG("kv disk tier: request %llu: fetching %zu entries%s from disk (to token %lld)",
+@@ -3300,7 +3301,7 @@ void Engine::disk_tick() {
+             for (const auto& w : P.ck_wait) {
+                 const DiskTier::Put p = disk_->put_ckpt(KJKey{ w.key.hi, w.key.lo }, w.pos,
+                                                         ck_store_.at(w.slot), w.slot,
+-                                                        mono_to_wall_ns(w.used_ns), {w.semantic.hi, w.semantic.lo});
++                                                        mono_to_wall_ns(w.used_ns), {w.semantic.hi, w.semantic.lo}, w.disk_owner);
+                 if (p != DiskTier::Put::Queued) done.push_back({ w, p == DiskTier::Put::OnDisk });
+             }
+             if (!done.empty()) {
+@@ -3804,6 +3805,19 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
+                 d.bytes_read = st.bytes_read.load();
+                 d.verify_failures = st.verify_failures.load();
+                 d.evictions = st.evictions.load() + st.ttl_evictions.load();
++                if (disk_->config().chat_store) {
++                    const std::string db = disk_->config().dir + "/chat-store.sqlite";
++                    struct stat st{};
++                    d.used_bytes = ::stat(db.c_str(), &st) == 0 ? st.st_blocks * 512 : 0;
++                    if (::stat((db + "-wal").c_str(), &st) == 0) d.used_bytes += st.st_blocks * 512;
++                    // Expose usable filesystem capacity instead of a fixed pool size.
++                    struct statvfs v{};
++                    d.cap_bytes = d.used_bytes;
++                    if (::statvfs(db.c_str(), &v) == 0)
++                        d.cap_bytes += std::max<int64_t>(0, (int64_t)v.f_bavail * (int64_t)v.f_frsize -
++                                                            disk_->config().keep_free_bytes);
++                    return d;
++                }
+                 d.used_bytes = disk_->used_slots(KJ_BLOCKS) * disk_->pitch(KJ_BLOCKS) +
+                                disk_->used_slots(KJ_CKPTS) * disk_->pitch(KJ_CKPTS);
+                 d.cap_bytes = disk_->capacity(KJ_BLOCKS) * disk_->pitch(KJ_BLOCKS) +
+diff --git a/core/engine.h b/core/engine.h
+index 08a3cb5..2beec86 100644
+--- a/core/engine.h
++++ b/core/engine.h
+@@ -1151,7 +1151,7 @@ private:
+     int  open_disk_tier();
+     void disk_tick();
+     bool disk_fetch(const Request& req, const HitCap* cap);
+-    bool issue_disk_fetch(uint64_t request_id, const PrefixCache::DiskFetchPlan& plan);
++    bool issue_disk_fetch(uint64_t request_id, const PrefixCache::DiskFetchPlan& plan, const std::string& label);
+     bool prefetch_session(const std::string& label);
+     void prefetch_idle();
+     std::mutex prefetch_mu_;
+diff --git a/core/engine_bringup.cpp b/core/engine_bringup.cpp
+index 2d1c14a..d092b30 100644
+--- a/core/engine_bringup.cpp
++++ b/core/engine_bringup.cpp
+@@ -7339,6 +7339,10 @@ int Engine::open_disk_tier() {
+     const std::string name = !cfg_.served_model_name.empty() ? cfg_.served_model_name
+                            : (meta_.name && meta_.name[0] ? std::string(meta_.name) : std::string("model"));
+     c.dir = cfg_.prefix_cache_disk_dir + "/" + name;
++    if (const char* mode = std::getenv("RAD_CHAT_STORE")) {
++        if (std::string(mode) != "1" || !ck_on) return off("bad RAD_CHAT_STORE or no checkpoints");
++        c.chat_store = true;
++    }
+     c.fp = fp;
+     c.block_payload = entry_payload;
+     c.block_pitch = entry_pitch;
+diff --git a/core/mem/chat_store.cpp b/core/mem/chat_store.cpp
+new file mode 100644
+index 0000000..925ac31
+--- /dev/null
++++ b/core/mem/chat_store.cpp
+@@ -0,0 +1,243 @@
++#include "mem/chat_store.h"
++#include <algorithm>
++#include <cstring>
++#include <fcntl.h>
++#include <sqlite3.h>
++#include <sys/statvfs.h>
++#include <unistd.h>
++#include <zstd.h>
++
++namespace rad {
++namespace {
++struct Query {
++  sqlite3_stmt *q = nullptr;
++  Query(sqlite3 *db, const char *sql) {
++    sqlite3_prepare_v2(db, sql, -1, &q, nullptr);
++  }
++  ~Query() { sqlite3_finalize(q); }
++  int step() { return q ? sqlite3_step(q) : SQLITE_ERROR; }
++  bool blob(int i, const void *p, int n) {
++    return q && sqlite3_bind_blob(q, i, p, n, SQLITE_STATIC) == SQLITE_OK;
++  }
++  bool number(int i, int64_t n) {
++    return q && sqlite3_bind_int64(q, i, n) == SQLITE_OK;
++  }
++  bool text(int i, const std::string &s) {
++    return q && sqlite3_bind_text(q, i, s.data(), (int)s.size(),
++                                  SQLITE_STATIC) == SQLITE_OK;
++  }
++  bool copy(int i, void *p, int n) {
++    if (sqlite3_column_bytes(q, i) != n || !sqlite3_column_blob(q, i))
++      return false;
++    std::memcpy(p, sqlite3_column_blob(q, i), n);
++    return true;
++  }
++};
++bool exec(sqlite3 *db, const std::string &sql) {
++  return sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK;
++}
++} // namespace
++void ChatStore::close() {
++  if (db_)
++    sqlite3_close(db_);
++  db_ = nullptr;
++  std::vector<char>().swap(buf_);
++}
++
++bool ChatStore::open(const std::string &dir, const std::string &abi,
++                     int64_t reserve, JournalIndex &ix,
++                     int64_t limits[2]) {
++  path_ = dir + "/chat-store.sqlite";
++  reserve_ = reserve;
++  int fd =
++      ::open(path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
++  if (fd < 0)
++    return false;
++  ::close(fd);
++  if (sqlite3_open_v2(path_.c_str(), &db_,
++                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
++                      nullptr) != SQLITE_OK)
++    return false;
++  sqlite3_busy_timeout(db_, 3000);
++  // Keep payloads separate so replay and accounting only scan compact metadata.
++  if (!exec(
++          db_,
++          "PRAGMA page_size=4096; PRAGMA auto_vacuum=INCREMENTAL;"
++          "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;"
++          "CREATE TABLE IF NOT EXISTS config(id INTEGER PRIMARY KEY "
++          "CHECK(id=1),"
++          "abi TEXT NOT NULL,version INTEGER NOT NULL,budget INTEGER NOT NULL);"
++          "CREATE TABLE IF NOT EXISTS objects(store INTEGER,slot INTEGER,k "
++          "BLOB NOT NULL,"
++          "record BLOB NOT NULL,size INTEGER NOT NULL,PRIMARY "
++          "KEY(store,slot),UNIQUE(store,k)) WITHOUT ROWID;"
++          "CREATE TABLE IF NOT EXISTS payloads(id INTEGER PRIMARY KEY,data "
++          "BLOB NOT NULL);"
++          "CREATE TABLE IF NOT EXISTS heads(label TEXT PRIMARY KEY,tip BLOB "
++          "NOT NULL,"
++          "tokens INTEGER NOT NULL,updated_ns INTEGER NOT NULL,blocks BLOB NOT "
++          "NULL,"
++          "checkpoints BLOB NOT NULL);"
++          "CREATE TABLE IF NOT EXISTS traffic(label TEXT PRIMARY KEY,"
++          "read_bytes INTEGER NOT NULL, written_bytes INTEGER NOT NULL,"
++          "since INTEGER NOT NULL) WITHOUT ROWID;"))
++    return false;
++  // Keep the v1 schema readable by rollback builds. Zero means no application quota.
++  Query set(db_,
++            "INSERT INTO config VALUES(1,?,1,?) ON CONFLICT(id) DO UPDATE SET "
++            "budget=excluded.budget WHERE abi=excluded.abi AND version=1");
++  if (!set.text(1, abi) || !set.number(2, 0) ||
++      set.step() != SQLITE_DONE || sqlite3_changes(db_) != 1)
++    return false;
++  Query page(db_, "PRAGMA page_size");
++  if (page.step() != SQLITE_ROW || sqlite3_column_int(page.q, 0) != 4096)
++    return false;
++  sqlite3_reset(page.q);
++  int64_t sizes[2]{};
++  Query m(db_, "SELECT store,max(slot) FROM objects GROUP BY store");
++  int rc;
++  while ((rc = m.step()) == SQLITE_ROW) {
++    int s = sqlite3_column_int(m.q, 0);
++    int64_t high = sqlite3_column_int64(m.q, 1);
++    if (s < 0 || s > 1 || high < 0 || high >= limits[s])
++      return false;
++    sizes[s] = high + 1;
++  }
++  if (rc != SQLITE_DONE)
++    return false;
++  ix.resize(sizes[0], sizes[1]);
++  Query rows(db_,
++             "SELECT store,slot,k,record FROM objects ORDER BY store,slot");
++  while ((rc = rows.step()) == SQLITE_ROW) {
++    KJRecord r{};
++    KJKey k{};
++    if (!rows.copy(3, &r, sizeof r) || !rows.copy(2, &k, sizeof k) ||
++        !kj_ok(r) || r.kind != (uint8_t)KJKind::Add ||
++        r.store != sqlite3_column_int(rows.q, 0) ||
++        r.slot != sqlite3_column_int(rows.q, 1) || r.slot < 0 || k != r.key())
++      return false;
++    ix.apply(r);
++  }
++  return rc == SQLITE_DONE;
++}
++
++bool ChatStore::room(int64_t bytes) const {
++  struct statvfs v{};
++  return ::statvfs(path_.c_str(), &v) == 0 &&
++         (int64_t)v.f_bavail * (int64_t)v.f_frsize - reserve_ >=
++             2 * bytes + (1 << 20);
++}
++bool ChatStore::begin(int64_t bytes) {
++  writes_.clear();
++  return room(bytes) && exec(db_, "BEGIN IMMEDIATE");
++}
++// Called only on the disk writer thread. A chat keeps its counters even
++// when a new manifest, compaction or explicit cache clear drops old objects.
++bool ChatStore::charge(const std::string &label, int64_t reads, int64_t writes) {
++  Query q(db_, "INSERT INTO traffic VALUES(?,?,?,unixepoch()) "
++               "ON CONFLICT(label) DO UPDATE SET "
++               "read_bytes=read_bytes+excluded.read_bytes,"
++               "written_bytes=written_bytes+excluded.written_bytes");
++  return q.text(1, label) && q.number(2, reads) && q.number(3, writes) &&
++         q.step() == SQLITE_DONE;
++}
++bool ChatStore::record_read(const std::string &label, int64_t bytes) {
++  return charge(label, bytes, 0);
++}
++bool ChatStore::finish(bool ok, int64_t &committed_bytes) {
++  int64_t total = 0;
++  for (const auto &[label, n] : writes_) {
++    ok = ok && charge(label, 0, n);
++    total += n;
++  }
++  writes_.clear();
++  committed_bytes = 0;
++  if (ok && exec(db_, "COMMIT")) {
++    committed_bytes = total;
++    return true;
++  }
++  exec(db_, "ROLLBACK");
++  return false;
++}
++bool ChatStore::put(KJRecord r, const void *data, size_t pitch, const std::string &owner) {
++  kj_seal(&r);
++  KJKey key = r.key();
++  if (buf_.size() < ZSTD_compressBound(pitch))
++    buf_.resize(ZSTD_compressBound(pitch));
++  size_t n = ZSTD_compress(buf_.data(), buf_.size(), data, pitch, 1);
++  if (ZSTD_isError(n))
++    return false;
++  if (n < pitch)
++    data = buf_.data();
++  else
++    n = pitch;
++  Query obj(db_, "INSERT INTO objects VALUES(?,?,?,?,?)");
++  Query payload(db_, "INSERT INTO payloads VALUES(?,?)");
++  const bool stored = obj.number(1, r.store) && obj.number(2, r.slot) &&
++         obj.blob(3, &key, sizeof key) && obj.blob(4, &r, sizeof r) &&
++         obj.number(5, n) && obj.step() == SQLITE_DONE &&
++         payload.number(1, ((int64_t)r.store << 32) + r.slot) &&
++         payload.blob(2, data, n) && payload.step() == SQLITE_DONE;
++  if (stored) writes_[owner] += n;
++  return stored;
++}
++
++bool ChatStore::read(int store, int32_t slot, size_t count, void *dest,
++                     size_t pitch, int64_t &encoded) const {
++  encoded = 0;
++  sqlite3 *db = nullptr;
++  int rc = sqlite3_open_v2(path_.c_str(), &db,
++                           SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nullptr);
++  bool ok = false;
++  if (rc == SQLITE_OK) {
++    sqlite3_busy_timeout(db, 3000);
++    Query rows(db,
++               "SELECT id,data FROM payloads WHERE id>=? AND id<? ORDER BY id");
++    int64_t id = ((int64_t)store << 32) + slot;
++    ok = rows.number(1, id) && rows.number(2, id + count);
++    for (size_t i = 0; ok && i < count; ++i) {
++      if (rows.step() != SQLITE_ROW ||
++          sqlite3_column_int64(rows.q, 0) != id + (int64_t)i) {
++        ok = false;
++        break;
++      }
++      auto *p = static_cast<char *>(dest) + i * pitch;
++      size_t n = sqlite3_column_bytes(rows.q, 1);
++      const void *bytes = sqlite3_column_blob(rows.q, 1);
++      if (!bytes || n > pitch)
++        ok = false;
++      else if (n == pitch)
++        std::memcpy(p, bytes, n);
++      else
++        ok = ZSTD_decompress(p, pitch, bytes, n) == pitch;
++      if (ok) encoded += n;
++    }
++  }
++  if (db)
++    sqlite3_close(db);
++  return ok;
++}
++
++bool ChatStore::publish(const std::string &label, KJKey tip, int64_t tokens,
++                        uint64_t time, const std::vector<int32_t> &blocks,
++                        const std::vector<int32_t> &ckpts) {
++  // A single durable commit swaps only this chat's complete manifest.
++  if (!room((blocks.size() + ckpts.size()) * sizeof(int32_t))) return false;
++  Query h(db_, "INSERT OR REPLACE INTO heads VALUES(?,?,?,?,?,?)");
++  return h.text(1, label) && h.blob(2, &tip, sizeof tip) &&
++         h.number(3, tokens) && h.number(4, time) &&
++         h.blob(5, blocks.data(), blocks.size() * 4) &&
++         h.blob(6, ckpts.data(), ckpts.size() * 4) && h.step() == SQLITE_DONE;
++}
++std::vector<std::pair<std::string, KJKey>> ChatStore::sessions() const {
++  std::vector<std::pair<std::string, KJKey>> out;
++  Query h(db_, "SELECT label,tip FROM heads");
++  while (h.step() == SQLITE_ROW) {
++    KJKey key{};
++    if (h.copy(1, &key, sizeof key))
++      out.emplace_back(
++          reinterpret_cast<const char *>(sqlite3_column_text(h.q, 0)), key);
++  }
++  return out;
++}
++} // namespace rad
+diff --git a/core/mem/chat_store.h b/core/mem/chat_store.h
+new file mode 100644
+index 0000000..c458b81
+--- /dev/null
++++ b/core/mem/chat_store.h
+@@ -0,0 +1,35 @@
++#pragma once
++#include "mem/kvjournal.h"
++#include <string>
++#include <vector>
++#include <unordered_map>
++struct sqlite3;
++namespace rad {
++// The tier gate owns the directory. One writer, independent WAL readers.
++// Object identities are Radiance chain hashes scoped to this exact tier ABI.
++class ChatStore {
++  sqlite3 *db_ = nullptr;
++  std::string path_;
++  int64_t reserve_ = 0;
++  bool room(int64_t bytes) const;
++  std::vector<char> buf_;
++  std::unordered_map<std::string, int64_t> writes_;
++  bool charge(const std::string &label, int64_t reads, int64_t writes);
++
++public:
++  ~ChatStore() { close(); }
++  explicit operator bool() const { return db_ != nullptr; }
++  bool open(const std::string &dir, const std::string &abi, int64_t reserve, JournalIndex &ix, int64_t limits[2]);
++  void close();
++  bool begin(int64_t bytes);
++  bool put(KJRecord record, const void *data, size_t pitch, const std::string &owner);
++  bool finish(bool ok, int64_t &committed_bytes);
++  bool record_read(const std::string &label, int64_t bytes);
++  bool read(int store, int32_t slot, size_t count, void *dest,
++            size_t pitch, int64_t &encoded) const;
++  bool publish(const std::string &label, KJKey tip, int64_t tokens,
++               uint64_t time, const std::vector<int32_t> &blocks,
++               const std::vector<int32_t> &checkpoints);
++  std::vector<std::pair<std::string, KJKey>> sessions() const;
++};
++} // namespace rad
+diff --git a/core/mem/kvdisk.cpp b/core/mem/kvdisk.cpp
+index cf50b5e..7afb24a 100644
+--- a/core/mem/kvdisk.cpp
++++ b/core/mem/kvdisk.cpp
+@@ -79,6 +79,7 @@ void DiskTier::remember_session(const std::string& label, const KJKey& tip) {
+ }
+ 
+ std::vector<std::pair<std::string, KJKey>> DiskTier::saved_sessions() const {
++    if (chats_) return chats_.sessions();
+     std::vector<std::pair<std::string, KJKey>> out;
+     std::error_code ec;
+     for (std::filesystem::directory_iterator i(cfg_.dir, ec), end; !ec && i != end && out.size() < 4096;
+@@ -149,6 +150,7 @@ int DiskTier::open(const Config& c) {
+     cfg_ = c;
+     report_.clear();
+     auto off = [&](const std::string& why, int rc) {
++        chats_.close();
+         report_ = "kv disk tier: off -- " + why;
+         tier_gate_close(&gate_);
+         for (Store& st : st_) st.file.close();
+@@ -167,34 +169,46 @@ int DiskTier::open(const Config& c) {
+                        kKJTokens), RAD_E_UNSUPPORTED);
+     cfg_.fp.fp16(fp16_);
+ 
++    if (std::filesystem::exists(cfg_.dir + (cfg_.chat_store ? "/journal.bin" : "/chat-store.sqlite")))
++        return off("use separate directories for the pool and the chat store", RAD_E_INVAL);
+     const int g = tier_gate_open(cfg_.dir, cfg_.fp, &gate_);
+     if (g != RAD_OK) return off(gate_.why, g);
+ 
+     const std::string bp = cfg_.dir + "/blocks.bin", cp = cfg_.dir + "/ckpts.bin",
+                       jp = cfg_.dir + "/journal.bin";
+-    /* Room: what fallocate will still take, against the space that must stay free. */
+-    {
+-        struct statvfs vs{};
+-        if (::statvfs(cfg_.dir.c_str(), &vs) != 0) return off("statvfs failed", RAD_E_IO);
+-        const int64_t avail = (int64_t)vs.f_bavail * (int64_t)vs.f_frsize;
+-        const int64_t need = std::max<int64_t>(0, cfg_.block_pitch * cfg_.block_slots - allocated_bytes(bp)) +
+-                             std::max<int64_t>(0, cfg_.ckpt_pitch * cfg_.ckpt_slots - allocated_bytes(cp));
+-        if (avail - need < cfg_.keep_free_bytes)
+-            return off(fmt("%s free on %s, the tier still needs %s and %s must stay free",
+-                           humanb(avail).c_str(), cfg_.dir.c_str(), humanb(need).c_str(),
+-                           humanb(cfg_.keep_free_bytes).c_str()), RAD_E_NOMEM);
+-    }
+-    if (open_store(KJ_BLOCKS, bp, cfg_.block_pitch, cfg_.block_slots) != RAD_OK)
+-        return off("cannot open " + bp, RAD_E_IO);
+-    if (cfg_.ckpt_slots > 0 && open_store(KJ_CKPTS, cp, cfg_.ckpt_pitch, cfg_.ckpt_slots) != RAD_OK)
+-        return off("cannot open " + cp, RAD_E_IO);
+-    if (journal_.open(jp) != RAD_OK) return off("cannot open " + jp, RAD_E_IO);
++    if (!cfg_.chat_store) {
++        /* Room: what fallocate will still take, against the space that must stay free. */
++        {
++            struct statvfs vs{};
++            if (::statvfs(cfg_.dir.c_str(), &vs) != 0) return off("statvfs failed", RAD_E_IO);
++            const int64_t avail = (int64_t)vs.f_bavail * (int64_t)vs.f_frsize;
++            const int64_t need = std::max<int64_t>(0, cfg_.block_pitch * cfg_.block_slots - allocated_bytes(bp)) +
++                                 std::max<int64_t>(0, cfg_.ckpt_pitch * cfg_.ckpt_slots - allocated_bytes(cp));
++            if (avail - need < cfg_.keep_free_bytes)
++                return off(fmt("%s free on %s, the tier still needs %s and %s must stay free",
++                               humanb(avail).c_str(), cfg_.dir.c_str(), humanb(need).c_str(),
++                               humanb(cfg_.keep_free_bytes).c_str()), RAD_E_NOMEM);
++        }
++        if (open_store(KJ_BLOCKS, bp, cfg_.block_pitch, cfg_.block_slots) != RAD_OK)
++            return off("cannot open " + bp, RAD_E_IO);
++        if (cfg_.ckpt_slots > 0 && open_store(KJ_CKPTS, cp, cfg_.ckpt_pitch, cfg_.ckpt_slots) != RAD_OK)
++            return off("cannot open " + cp, RAD_E_IO);
++        if (journal_.open(jp) != RAD_OK) return off("cannot open " + jp, RAD_E_IO);
+ 
++    }
+     /* Replay. */
+     const uint64_t t0 = rad_mono_ns();
+-    JournalIndex ix(cfg_.block_slots, cfg_.ckpt_slots);
+-    KVJournal::ReplayStats rs;
+-    if (journal_.replay([&](const KJRecord& r) { ix.apply(r); }, &rs) != RAD_OK)
++    JournalIndex ix;
++    KVJournal::ReplayStats rs{};
++    if (cfg_.chat_store) {
++        cfg_.ttl_s = 0;
++        int64_t limits[2] = { INT32_MAX, INT32_MAX };
++        if (!chats_.open(cfg_.dir, cfg_.fp.sha_hex(), cfg_.keep_free_bytes, ix, limits))
++            return off("cannot open chat store", RAD_E_IO);
++        gate_.cold = ix.entries(0).empty();
++        gate_.why = "persistent chat snapshots, no quota, reserve " + humanb(cfg_.keep_free_bytes);
++    } else ix.resize(cfg_.block_slots, cfg_.ckpt_slots);
++    if (!chats_ && journal_.replay([&](const KJRecord& r) { ix.apply(r); }, &rs) != RAD_OK)
+         return off("cannot read " + jp, RAD_E_IO);
+     epoch_ = ix.max_epoch() + 1;
+ 
+@@ -204,11 +218,14 @@ int DiskTier::open(const Config& c) {
+         order.reserve(ix.entries(s).size());
+         for (const auto& kv : ix.entries(s)) {
+             const KJLive& L = kv.second;
++            if (chats_ && L.slot >= 0 && (size_t)L.slot >= st.slots.size())
++                st.slots.resize((size_t)L.slot + 1);
+             if (L.slot < 0 || (size_t)L.slot >= st.slots.size()) continue;
+             Slot& sl = st.slots[(size_t)L.slot];
+             sl.key = L.key;
+             sl.parent = L.parent;
+             sl.wall_ns = L.wall_ns;
++            sl.n_tok = L.n_tok;
+             sl.pos = L.pos;
+             sl.state = 1;
+             st.index.emplace(L.key, L.slot);
+@@ -239,7 +256,7 @@ int DiskTier::open(const Config& c) {
+ 
+     /* Compaction: a journal far larger than its live set is rewritten once, here. */
+     bool compacted = false;
+-    if (journal_.size() > 2 * live * (int64_t)sizeof(KJRecord) + (64ll << 20)) {
++    if (!chats_ && journal_.size() > 2 * live * (int64_t)sizeof(KJRecord) + (64ll << 20)) {
+         journal_.close();
+         if (KVJournal::rewrite(jp, ix.as_records()) != RAD_OK) return off("compaction failed", RAD_E_IO);
+         if (journal_.open(jp) != RAD_OK || journal_.replay(nullptr, nullptr) != RAD_OK)
+@@ -271,6 +288,8 @@ int DiskTier::open(const Config& c) {
+                   compacted ? ", compacted" : "",
+                   (long long)st_[0].live, (long long)(st_[0].live * cfg_.block_tokens),
+                   (long long)st_[1].live);
++    if (chats_) report_ = fmt("kv disk tier: %s, %s, %lld blocks and %lld checkpoints",
++                              cfg_.dir.c_str(), gate_.why.c_str(), (long long)st_[0].live, (long long)st_[1].live);
+     return RAD_OK;
+ }
+ 
+@@ -299,6 +318,12 @@ void DiskTier::close() {
+         readers_.clear();
+     }
+     journal_.close();
++    // A reader can finish after the writer has stopped.
++    for (const auto& [label, n] : read_charges_)
++        if (!chats_.record_read(label, n)) RAD_WARN("Cannot persist final snapshot read count");
++    read_charges_.clear();
++    chats_.close();
++    session_tips_.clear();
+     for (Store& st : st_) {
+         st.file.close();
+         std::vector<Slot>().swap(st.slots);
+@@ -407,6 +432,11 @@ int32_t DiskTier::take_slot_locked(int s, std::vector<KJRecord>* jr) {
+         const Slot& sl = st.slots[(size_t)i];
+         if (sl.state == 0 && sl.pins == 0) return i;
+     }
++    if (chats_) {
++        if (st.slots.size() >= INT32_MAX) return -1;
++        st.slots.emplace_back();
++        return (int32_t)st.slots.size() - 1;
++    }
+     /* Full: the least valuable live slot no reader holds. */
+     int32_t i = st.head;
+     for (int guard = 0; i >= 0 && guard < 4096; ++guard) {
+@@ -435,7 +465,7 @@ int32_t DiskTier::take_slot_locked(int s, std::vector<KJRecord>* jr) {
+ 
+ DiskTier::Put DiskTier::put_block(const KJKey& key, const KJKey& parent, int64_t depth,
+                                   const int32_t* toks, int n_tok, void* src, int32_t src_slot,
+-                                  uint64_t use_wall_ns) {
++                                  uint64_t use_wall_ns, Owner owner) {
+     if (!enabled_) return Put::Off;
+     {
+         std::lock_guard lk(mu_);
+@@ -455,6 +485,7 @@ DiskTier::Put DiskTier::put_block(const KJKey& key, const KJKey& parent, int64_t
+     op.src = src;
+     op.src_slot = src_slot;
+     op.use_wall = use_wall_ns;
++    op.owner = std::move(owner);
+     std::lock_guard lk(qmu_);
+     if (q_blocks_ >= cfg_.queue_blocks) {
+         stats_.skipped.fetch_add(1, std::memory_order_relaxed);
+@@ -467,7 +498,7 @@ DiskTier::Put DiskTier::put_block(const KJKey& key, const KJKey& parent, int64_t
+ }
+ 
+ DiskTier::Put DiskTier::put_ckpt(const KJKey& key, int64_t pos, void* src, int32_t src_slot,
+-                                 uint64_t use_wall_ns, KJKey semantic) {
++                                 uint64_t use_wall_ns, KJKey semantic, Owner owner) {
+     if (!enabled_ || cfg_.ckpt_slots <= 0) return Put::Off;
+     {
+         std::lock_guard lk(mu_);
+@@ -485,6 +516,7 @@ DiskTier::Put DiskTier::put_ckpt(const KJKey& key, int64_t pos, void* src, int32
+     op.src = src;
+     op.src_slot = src_slot;
+     op.use_wall = use_wall_ns;
++    op.owner = std::move(owner);
+     std::lock_guard lk(qmu_);
+     if (q_ckpts_ >= cfg_.queue_ckpts) {
+         stats_.skipped.fetch_add(1, std::memory_order_relaxed);
+@@ -547,7 +579,7 @@ int64_t DiskTier::used_slots(int store) const {
+ bool DiskTier::busy() const {
+     {
+         std::lock_guard lk(qmu_);
+-        if (!q_.empty() || !session_tips_.empty() || writing_) return true;
++        if (!q_.empty() || !session_tips_.empty() || !read_charges_.empty() || writing_) return true;
+     }
+     return reads_inflight_.load() > 0;
+ }
+@@ -577,19 +609,54 @@ void DiskTier::drain(std::vector<Landed>* landed, std::vector<Evicted>* evicted,
+ 
+ /* ------------------------------------------------------------------ the writer */
+ 
++// Only the writer changes the index. A tip can arrive before its checkpoint or
++// any of its blocks. Leave the previous head untouched and retry after landings.
++bool DiskTier::publish_chat(const std::string& label, KJKey tip) {
++    std::vector<int32_t> blocks, ckpts;
++    int64_t tokens = 0;
++    {
++        std::lock_guard lk(mu_);
++        auto& bs = st_[KJ_BLOCKS];
++        auto& cs = st_[KJ_CKPTS];
++        auto top = cs.index.find(tip);
++        if (top == cs.index.end()) return false;
++        tokens = cs.slots[top->second].pos;
++        if (tokens <= 0 || tokens % cfg_.block_tokens || tokens / cfg_.block_tokens > bs.live) return false;
++        KJKey key = tip;
++        for (int64_t d = tokens / cfg_.block_tokens; d > 0; --d) {
++            auto it = bs.index.find(key);
++            if (it == bs.index.end()) return false;
++            const Slot& slot = bs.slots[it->second];
++            if (slot.pos != d-1 || slot.n_tok != cfg_.block_tokens) return false;
++            blocks.push_back(it->second);
++            auto c = cs.index.find(key);
++            if (c != cs.index.end() && cs.slots[c->second].pos == d * cfg_.block_tokens)
++                ckpts.push_back(c->second);
++            key = slot.parent;
++        }
++        if (key.valid()) return false;
++    }
++    if (chats_.publish(label, tip, tokens, wall_ns_now(), blocks, ckpts)) return true;
++    RAD_WARN("chat snapshot publication failed; previous manifest retained");
++    return false;
++}
++
+ void DiskTier::writer_main() {
++    std::unordered_map<std::string, KJKey> pending;
+     uint64_t last_ttl = rad_mono_ns();
+     for (;;) {
+         std::vector<Op> batch;
+         std::unordered_map<std::string, KJKey> labels;
++        std::unordered_map<std::string, int64_t> charges;
+         {
+             std::unique_lock lk(qmu_);
+             qcv_.wait_for(lk, std::chrono::seconds(1), [&] {
+-                return stop_ || (!paused_ && (!q_.empty() || !session_tips_.empty()));
++                return stop_ || (!paused_ && (!q_.empty() || !session_tips_.empty() || !read_charges_.empty()));
+             });
+             if (stop_ && ((q_.empty() && session_tips_.empty()) || paused_)) break;
+             if (!paused_) {
+                 labels.swap(session_tips_);
++                charges.swap(read_charges_);
+                 int64_t bytes = 0;
+                 while (!q_.empty() && (batch.empty() || bytes < cfg_.batch_bytes)) {
+                     Op& op = q_.front();
+@@ -601,10 +668,21 @@ void DiskTier::writer_main() {
+                     q_.pop_front();
+                 }
+             }
+-            writing_ = !batch.empty() || !labels.empty();
++            writing_ = !batch.empty() || !labels.empty() || !charges.empty();
+         }
++        for (const auto& [label, n] : charges)
++            if (!chats_.record_read(label, n)) RAD_WARN("Cannot persist snapshot read count");
+         if (!batch.empty()) process(batch);
+-        for (const auto& [label, key] : labels) write_session_tip(cfg_.dir, label, key);
++        for (const auto& [label, key] : labels) {
++            if (chats_) pending[label] = key;
++            else write_session_tip(cfg_.dir, label, key);
++        }
++        if (!labels.empty() || !batch.empty()) {
++            for (auto it = pending.begin(); it != pending.end();) {
++                if (publish_chat(it->first, it->second)) it = pending.erase(it);
++                else ++it;
++            }
++        }
+         const uint64_t now = rad_mono_ns();
+         if (cfg_.ttl_s > 0 && now - last_ttl >= kTtlEveryNs) {
+             last_ttl = now;
+@@ -621,6 +699,7 @@ void DiskTier::writer_main() {
+ }
+ 
+ void DiskTier::flush_journal(std::vector<KJRecord>* jr) {
++    if (chats_) jr->clear();
+     if (jr->empty()) return;
+     const uint64_t t0 = rad_mono_ns();
+     if (journal_.append(jr->data(), jr->size()) != RAD_OK)
+@@ -663,6 +742,9 @@ void DiskTier::process(std::vector<Op>& batch) {
+         if (op.kind == OpKind::Write) { writes.push_back(op); continue; }
+         if (!writes.empty()) { do_writes(writes, &jr); writes.clear(); }
+         std::lock_guard lk(mu_);
++        // Memory eviction must never remove durable snapshots. Maintenance
++        // takes the same exclusive directory gate while the tier is offline.
++        if (chats_) continue;
+         switch (op.kind) {
+             case OpKind::Free: {
+                 Store& st = st_[op.store];
+@@ -749,6 +831,7 @@ void DiskTier::do_writes(std::vector<Op>& w, std::vector<KJRecord>* jr) {
+             sl.state = 2;
+             sl.key = op.key;
+             sl.parent = op.parent;
++            sl.n_tok = op.n_tok;
+             sl.pos = op.pos;
+             slot[i] = s;
+         }
+@@ -775,11 +858,11 @@ void DiskTier::do_writes(std::vector<Op>& w, std::vector<KJRecord>* jr) {
+                (char*)w[j].src == (char*)w[j - 1].src + P && (int64_t)(j - i + 1) * P <= kRunBytes &&
+                !(cfg_.fail_write && cfg_.fail_write(s, slot[j])))
+             ++j;
+-        const int rc = st_[s].file.write_at(w[i].src, (int64_t)slot[i] * P, (int64_t)(j - i) * P);
++        const int rc = chats_ ? RAD_OK : st_[s].file.write_at(w[i].src, (int64_t)slot[i] * P, (int64_t)(j - i) * P);
+         if (rc == RAD_OK) {
+             for (size_t k = i; k < j; ++k) ok[k] = 1;
+             wrote[s] = true;
+-            stats_.bytes_written.fetch_add((int64_t)(j - i) * P, std::memory_order_relaxed);
++            if (!chats_) stats_.bytes_written.fetch_add((int64_t)(j - i) * P, std::memory_order_relaxed);
+         } else {
+             stats_.write_errors.fetch_add((int64_t)(j - i), std::memory_order_relaxed);
+         }
+@@ -787,11 +870,14 @@ void DiskTier::do_writes(std::vector<Op>& w, std::vector<KJRecord>* jr) {
+     }
+     /* 4. Data durable, 5. then the ADDs. */
+     const uint64_t t1 = rad_mono_ns();
+-    if (cfg_.sync)
++    if (cfg_.sync && !chats_)
+         for (int s = 0; s < 2; ++s)
+             if (wrote[s]) (void)::fdatasync(st_[s].file.fd());
+     /* One clock for the batch, so its chains are ordered by depth alone among themselves. */
+     const uint64_t now = wall_ns_now();
++    int64_t bytes = 0;
++    if (chats_) for (size_t i = 0; i < n; ++i) if (ok[i]) bytes += pitch(w[i].store);
++    bool committed = !bytes || chats_.begin(bytes);
+     for (size_t i = 0; i < n; ++i) {
+         if (!ok[i]) continue;
+         const Op& op = w[i];
+@@ -806,8 +892,18 @@ void DiskTier::do_writes(std::vector<Op>& w, std::vector<KJRecord>* jr) {
+         r.pos = op.pos;
+         r.n_tok = (uint16_t)op.n_tok;
+         std::memcpy(r.tokens, op.tokens, sizeof r.tokens);
+-        jr->push_back(r);
++        static const std::string anonymous;
++        if (chats_) committed = committed && chats_.put(r, op.src, pitch(op.store),
++                                                        op.owner ? *op.owner : anonymous);
++        else jr->push_back(r);
+     }
++    int64_t encoded = 0;
++    if (bytes && !chats_.finish(committed, encoded)) {
++        RAD_WARN("chat snapshot batch rejected (capacity or I/O); existing snapshots retained");
++        stats_.write_errors.fetch_add(1, std::memory_order_relaxed);
++        std::fill(ok.begin(), ok.end(), 0);
++    }
++    if (encoded) stats_.bytes_written.fetch_add(encoded, std::memory_order_relaxed);
+     flush_journal(jr);
+     stats_.sync_ns.fetch_add((int64_t)(rad_mono_ns() - t1), std::memory_order_relaxed);
+     /* 6. Findable, and the sources released. Shallowest first: lru_insert then puts each deeper
+@@ -896,10 +992,11 @@ CacheLoadProgress DiskTier::ReadProgress::sample(CacheLoadStatus status) const {
+             read.workers + verification.workers, id, status, read.sample(now), verification.sample(now)};
+ }
+ 
+-uint64_t DiskTier::fetch(std::vector<Read> reads, std::shared_ptr<const ReadProgress>* progress) {
++uint64_t DiskTier::fetch(std::vector<Read> reads, std::shared_ptr<const ReadProgress>* progress, const std::string& label) {
+     auto job = std::make_shared<ReadJob>();
+     job->id = next_fetch_.fetch_add(1);
+     job->reads = std::move(reads);
++    if (persistent_session_label(label)) job->label = label;
+     if (progress) {
+         job->progress = std::make_shared<ReadProgress>();
+         job->progress->id = job->id;
+@@ -978,7 +1075,10 @@ void DiskTier::reader_main() {
+             const int s = J.reads[t.first].store;
+             const int64_t P = pitch(s), PL = payload(s);
+             const uint64_t read_start = J.progress ? J.progress->begin_read() : 0;
+-            const int rc = st_[s].file.read_at(J.reads[t.first].dst, (int64_t)s0 * P, (int64_t)t.n * P);
++            int64_t encoded = 0;
++            const int rc = chats_ ?
++                (chats_.read(s, s0, t.n, J.reads[t.first].dst, P, encoded) ? RAD_OK : RAD_E_IO) :
++                st_[s].file.read_at(J.reads[t.first].dst, (int64_t)s0 * P, (int64_t)t.n * P);
+             const uint64_t verify_start = J.progress ? J.progress->finish_read(read_start, rc == RAD_OK) : 0;
+             int64_t verified = 0;
+             for (size_t k = t.first; k < t.first + t.n; ++k) {
+@@ -992,7 +1092,8 @@ void DiskTier::reader_main() {
+             if (J.progress && rc == RAD_OK)
+                 J.progress->finish_verification(verify_start, s == KJ_BLOCKS ? verified : 0, verified * P);
+             stats_.reads.fetch_add((int64_t)t.n, std::memory_order_relaxed);
+-            stats_.bytes_read.fetch_add((int64_t)t.n * P, std::memory_order_relaxed);
++            if (chats_) J.encoded.fetch_add(encoded, std::memory_order_relaxed);
++            stats_.bytes_read.fetch_add(chats_ ? encoded : (int64_t)t.n * P, std::memory_order_relaxed);
+             std::lock_guard lk(mu_);
+             Store& st = st_[s];
+             for (size_t k = t.first; k < t.first + t.n; ++k) {
+@@ -1005,6 +1106,12 @@ void DiskTier::reader_main() {
+             }
+         }
+         if (J.left.fetch_sub(1) == 1) {
++            // One accounting update per fetch, off the restore path.
++            if (const int64_t n = J.encoded.load()) {
++                std::lock_guard lk(qmu_);
++                read_charges_[J.label] += n;
++                qcv_.notify_one();
++            }
+             {
+                 std::lock_guard dl(dmu_);
+                 fetched_.push_back({ J.id, std::move(J.reads) });
+diff --git a/core/mem/kvdisk.h b/core/mem/kvdisk.h
+index 498ce88..90254c6 100644
+--- a/core/mem/kvdisk.h
++++ b/core/mem/kvdisk.h
+@@ -31,6 +31,7 @@
+ #pragma once
+ #include "device/directio.h"
+ #include "mem/kvjournal.h"
++#include "mem/chat_store.h"
+ #include "sched/metrics_common.h"
+ 
+ #include <atomic>
+@@ -50,6 +51,7 @@ namespace rad {
+ class DiskTier {
+ public:
+     struct Config {
++        bool chat_store = false;
+         std::string dir;                 /* the tier root, model name included */
+         TierFingerprint fp;
+         int64_t block_payload = 0, block_pitch = 0, block_slots = 0;
+@@ -170,10 +172,11 @@ public:
+     /* `use_wall_ns` is the entry's last use on the wall clock (a publish stamps a whole chain with
+      * one clock), which orders the disk's eviction: oldest use first, deeper first among equals.
+      * 0 takes the write's own time. */
++    using Owner = std::shared_ptr<const std::string>;
+     Put put_block(const KJKey& key, const KJKey& parent, int64_t depth, const int32_t* toks,
+-                  int n_tok, void* src, int32_t src_slot, uint64_t use_wall_ns = 0);
++                  int n_tok, void* src, int32_t src_slot, uint64_t use_wall_ns = 0, Owner owner = {});
+     Put put_ckpt(const KJKey& key, int64_t pos, void* src, int32_t src_slot,
+-                 uint64_t use_wall_ns = 0, KJKey semantic = {});
++                 uint64_t use_wall_ns = 0, KJKey semantic = {}, Owner owner = {});
+     /* The key is gone (a client's delete, a failed read): FREE it, in order after any write of it
+      * already queued. */
+     void free_key(int store, const KJKey& key);
+@@ -186,7 +189,8 @@ public:
+ 
+     /* Read `reads` (each dst one pitch of the store) on the reader pool; the result comes back
+      * through drain(). Returns the fetch id and optionally publishes the job's counters. */
+-    uint64_t fetch(std::vector<Read> reads, std::shared_ptr<const ReadProgress>* progress = nullptr);
++    uint64_t fetch(std::vector<Read> reads, std::shared_ptr<const ReadProgress>* progress = nullptr,
++                   const std::string& label = {});
+     /* Results since the last call. */
+     void drain(std::vector<Landed>* landed, std::vector<Evicted>* evicted,
+                std::vector<Fetched>* fetched);
+@@ -205,6 +209,7 @@ public:
+ 
+ private:
+     struct Slot {
++        int n_tok = 0;
+         KJKey    key, parent;
+         uint64_t wall_ns = 0;
+         int64_t  pos = 0;
+@@ -236,8 +241,11 @@ private:
+         void*   src = nullptr;
+         int32_t src_slot = -1;
+         uint64_t use_wall = 0;
++        Owner owner;
+     };
+     struct ReadJob {
++        std::string label;
++        std::atomic<int64_t> encoded{0};
+         uint64_t id = 0;
+         std::vector<Read> reads;
+         std::vector<int32_t> slot;      /* resolved at submission, pinned */
+@@ -266,6 +274,8 @@ private:
+     KJRecord rec(KJKind k, int store, int32_t slot, const KJKey& key);
+ 
+     Config cfg_;
++    ChatStore chats_;
++    bool publish_chat(const std::string& label, KJKey tip);
+     bool enabled_ = false;
+     std::string report_;
+     TierGate gate_;
+@@ -284,6 +294,7 @@ private:
+     std::condition_variable qcv_, idle_cv_;
+     std::deque<Op> q_;
+     std::unordered_map<std::string, KJKey> session_tips_;
++    std::unordered_map<std::string, int64_t> read_charges_;
+     int64_t q_blocks_ = 0, q_ckpts_ = 0;
+     bool writing_ = false, paused_ = false, stop_ = false;
+     std::unordered_map<KJKey, uint64_t, KJKeyHash> touched_;   /* tip -> last TOUCH, mono ns */
+diff --git a/core/mem/kvjournal.cpp b/core/mem/kvjournal.cpp
+index 9cb63b3..8d4cdaa 100644
+--- a/core/mem/kvjournal.cpp
++++ b/core/mem/kvjournal.cpp
+@@ -591,6 +591,11 @@ int tier_gate_open(const std::string& dir, const TierFingerprint& fp, TierGate*
+     const std::string old_sha = have_json ? tier_json_sha(text) : std::string();
+     const std::string sha = fp.sha_hex();
+     const bool have_journal = exists(jr);
++    if (exists(dir + "/chat-store.sqlite") && (!have_json || old_sha != sha)) {
++        out->why = "chat store fingerprint differs; use a separate tier directory";
++        tier_gate_close(out);
++        return RAD_E_IO;
++    }
+     if (have_json && old_sha == sha) {
+         out->cold = !have_journal;
+         out->why = have_journal ? "fingerprint matches" : "no journal yet";
+diff --git a/core/mem/kvtier.cpp b/core/mem/kvtier.cpp
+index 81aba99..0dd6b32 100644
+--- a/core/mem/kvtier.cpp
++++ b/core/mem/kvtier.cpp
+@@ -173,7 +173,7 @@ void IdleTiers::disk_write(const BlockHash& key, Rec& r) {
+     if (!disk_ || r.on_disk || r.disk_q || r.host_slot < 0 || r.n_tok == 0) return;
+     const DiskTier::Put p = disk_->put_block(kj(key), kj(r.parent), r.depth, r.tok, r.n_tok,
+                                              arena_.at(r.host_slot), r.host_slot,
+-                                             mono_to_wall(r.used_ns));
++                                             mono_to_wall(r.used_ns), r.disk_owner);
+     if (p == DiskTier::Put::Queued) {
+         r.disk_q = true;
+         disk_busy_[r.host_slot] = false;
+@@ -472,7 +472,8 @@ void IdleTiers::release_snapshot(const BlockHash& key) {
+ /* ------------------------------------------------------------------ the cache's notices */
+ 
+ void IdleTiers::note_used(const BlockHash& key, const std::vector<int32_t>& blocks, uint64_t now_ns,
+-                          int64_t depth, const BlockHash* parent, const int32_t* toks, int n_tok) {
++                          int64_t depth, const BlockHash* parent, const int32_t* toks, int n_tok,
++                          const std::shared_ptr<const std::string>& owner) {
+     if (!host_on()) return;
+     std::lock_guard lk(mu_);
+     Rec& r = recs_[key];
+@@ -486,6 +487,8 @@ void IdleTiers::note_used(const BlockHash& key, const std::vector<int32_t>& bloc
+     if (r.tier == KVTier::Device && !r.pending) r.blocks = blocks;
+     /* What the disk slot's header and the journal carry. */
+     if (disk_ && toks && n_tok > 0 && n_tok <= kKJTokens && r.n_tok == 0) {
++        // Attach the submitting chat once. A shared hit cannot reassign the write.
++        r.disk_owner = owner;
+         r.n_tok = (uint8_t)n_tok;
+         std::memcpy(r.tok, toks, (size_t)n_tok * sizeof(int32_t));
+         if (parent) r.parent = *parent;
+diff --git a/core/mem/kvtier.h b/core/mem/kvtier.h
+index 2528e37..61cd9fc 100644
+--- a/core/mem/kvtier.h
++++ b/core/mem/kvtier.h
+@@ -59,6 +59,7 @@
+ #include <deque>
+ #include <functional>
+ #include <map>
++#include <memory>
+ #include <mutex>
+ #include <string>
+ #include <thread>
+@@ -127,7 +128,8 @@ public:
+      * index in its chain; among entries used at the same moment the deeper one is worth less. */
+     void note_used(const BlockHash& key, const std::vector<int32_t>& blocks, uint64_t now_ns,
+                    int64_t depth = 0, const BlockHash* parent = nullptr,
+-                   const int32_t* toks = nullptr, int n_tok = 0);
++                   const int32_t* toks = nullptr, int n_tok = 0,
++                   const std::shared_ptr<const std::string>& owner = {});
+     /* A lookup hit `n` blocks of a chain. Only the idle clock moves; no records are created. One
+      * lock for the whole chain, since a long prefix is thousands of blocks. */
+     void note_hits(const BlockHash* keys, int64_t n, uint64_t now_ns);
+@@ -423,6 +425,7 @@ private:
+         uint8_t  n_tok = 0;
+         int32_t  tok[kKJTokens] = {};
+         BlockHash parent;
++        std::shared_ptr<const std::string> disk_owner;
+         HostLru::iterator it;
+     };
+     /* Queue a write of the record's host copy to the disk. */
+diff --git a/core/mem/prefix.cpp b/core/mem/prefix.cpp
+index 3adb471..d41fac9 100644
+--- a/core/mem/prefix.cpp
++++ b/core/mem/prefix.cpp
+@@ -943,10 +943,12 @@ int PrefixCache::insert(uint64_t session,
+      * tiers would copy from blocks reassigned to another sequence. */
+     if (tiers_ && demotable_) {
+         const BlockHash root{};
++        auto owner = disk_ && DiskTier::persistent_session_label(label)
++            ? std::make_shared<const std::string>(label) : nullptr;
+         for (int64_t b = 0; b < n_full; ++b) {
+             const Entry& e = *entries[(size_t)b];
+             tiers_->note_used(hs[(size_t)b], e.blocks, now, b, b ? &hs[(size_t)b - 1] : &root,
+-                              e.tokens.data(), (int)e.tokens.size());
++                              e.tokens.data(), (int)e.tokens.size(), owner);
+         }
+     }
+     /* The session index names no blocks, so it is kept with or without a host copy. */
+@@ -2193,6 +2195,8 @@ void PrefixCache::queue_disk_ckpts(uint64_t session, const std::vector<BlockHash
+     policy_->select(pos, &keep);
+     std::sort(keep.begin(), keep.end());
+     KJKey tip{};
++    auto owner = DiskTier::persistent_session_label(label)
++        ? std::make_shared<const std::string>(label) : nullptr;
+     for (const auto& a : all) {
+         if (!std::binary_search(keep.begin(), keep.end(), a.first)) continue;
+         auto e = ck_by_prefix_.find(a.second);
+@@ -2206,7 +2210,7 @@ void PrefixCache::queue_disk_ckpts(uint64_t session, const std::vector<BlockHash
+         if (!c.valid || c.slot < 0 || c.on_disk || c.disk_busy || c.fetching) continue;
+         c.disk_busy = true;
+         ck_busy_[c.slot] = false;
+-        disk_ck_out_.push_back({ a.second, c.pos, c.slot, c.used_ns, c.semantic });
++        disk_ck_out_.push_back({ a.second, c.pos, c.slot, c.used_ns, c.semantic, owner });
+     }
+     if (tip.valid()) disk_->remember_session(label, tip);
+ }
+diff --git a/core/mem/prefix.h b/core/mem/prefix.h
+index 6e87013..1d13bea 100644
+--- a/core/mem/prefix.h
++++ b/core/mem/prefix.h
+@@ -597,6 +597,7 @@ public:
+         int32_t   slot = -1;
+         uint64_t  used_ns = 0;
+         BlockHash semantic;
++        std::shared_ptr<const std::string> disk_owner;
+     };
+     /* Snapshots queued since the last call; the engine writes each once its save has landed. */
+     void take_disk_ckpts(std::vector<DiskCkWrite>* out) {
+diff --git a/core/server/metrics.cpp b/core/server/metrics.cpp
+index cb1c7eb..c30dcec 100644
+--- a/core/server/metrics.cpp
++++ b/core/server/metrics.cpp
+@@ -598,14 +598,14 @@ std::string Metrics::render() const {
+         w.counter("radiance:prefix_disk_writes_total", "Disk-tier slots written.", L,
+                   c_disk_writes_.get());
+         w.counter("radiance:prefix_disk_bytes_written_total",
+-                  "Bytes the disk tier wrote (slot payloads and headers).", L,
++                  "Committed disk-tier payload bytes after encoding.", L,
+                   c_disk_bytes_written_.get());
+         w.counter("radiance:prefix_disk_skipped_total",
+                   "Disk writes skipped because the writer's queue was full.", L,
+                   c_disk_skipped_.get());
+         w.counter("radiance:prefix_disk_reads_total", "Disk-tier slots read back.", L,
+                   c_disk_reads_.get());
+-        w.counter("radiance:prefix_disk_bytes_read_total", "Bytes the disk tier read.", L,
++        w.counter("radiance:prefix_disk_bytes_read_total", "Encoded disk-tier payload bytes read.", L,
+                   c_disk_bytes_read_.get());
+         w.counter("radiance:prefix_disk_verify_failures_total",
+                   "Disk slots that failed their header or payload check (each served as a miss).",
+diff --git a/tests/kvdisk_test.cpp b/tests/kvdisk_test.cpp
+index 06a59f4..0b452aa 100644
+--- a/tests/kvdisk_test.cpp
++++ b/tests/kvdisk_test.cpp
+@@ -8,6 +8,7 @@
+ #include "mem/kvdisk.h"
+ 
+ #include <atomic>
++#include <sqlite3.h>
+ #include <cstdlib>
+ #include <cstring>
+ #include <filesystem>
+@@ -389,3 +390,112 @@ TEST(disk_refuses_without_room) {
+ }
+ 
+ RAD_TEST_MAIN()
++
++TEST(chat_snapshots_recover_share_and_replace) {
++    auto c = cfg(fresh("chat-store"), 1, 1);
++    c.chat_store = true;
++    const auto a = "coherence-" + std::string(64, 'a');
++    const auto b = "coherence-" + std::string(64, 'b');
++    Aligned src(2*c.block_pitch), ck(c.ckpt_pitch);
++    int32_t toks[4] = {1,2,3,4};
++    fill(src.at(0), 321);
++    DiskTier t;
++    CHECK_OK(t.open(c));
++    t.remember_session(a,K(2));
++    auto owner = std::make_shared<const std::string>(a);
++    t.put_ckpt(K(2),8,ck.at(0),0,0,{},owner);
++    t.quiesce();
++    CHECK(t.saved_sessions().empty());
++    t.put_block(K(1),{},0,toks,4,src.at(0),0,0,owner);
++    t.put_block(K(2),K(1),1,toks,4,src.at(c.block_pitch),1,0,owner);
++    t.remember_session(b,K(2));
++    t.quiesce();
++    CHECK_EQ(t.saved_sessions().size(),(size_t)2);
++    t.remember_session(a,K(3));
++    t.put_ckpt(K(3),4,ck.at(0),0,0,{},owner);
++    t.quiesce();
++    for (auto& entry : t.saved_sessions()) CHECK(entry.second == K(2));
++    t.close();
++    CHECK_OK(t.open(c));
++    CHECK_EQ(t.boot_blocks().size(),(size_t)2);
++    CHECK_EQ(t.saved_sessions().size(),(size_t)2);
++    DiskTier::Read r{};
++    r.store=KJ_BLOCKS; r.key=K(1); r.pos=0; r.n_tok=4;
++    std::memcpy(r.tokens,toks,sizeof toks);
++    Aligned dst(c.block_pitch);
++    r.dst=dst.at(0);
++    t.fetch({r},nullptr,b);
++    std::vector<DiskTier::Fetched> f;
++    drain_all(t,nullptr,nullptr,&f);
++    REQUIRE(!f.empty());
++    CHECK(f.front().reads.front().ok);
++    CHECK(std::memcmp(dst.at(0),src.at(0),kPayload)==0);
++    t.put_block(K(3),{},0,toks,4,src.at(0),0,0,owner);
++    t.remember_session(a,K(3));
++    t.quiesce();
++    CHECK_EQ(t.saved_sessions().size(),(size_t)2);
++    for (auto& entry : t.saved_sessions()) CHECK(entry.second == (entry.first==a ? K(3) : K(2)));
++    t.close();
++    sqlite3* db = nullptr;
++    REQUIRE(sqlite3_open_v2((c.dir+"/chat-store.sqlite").c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
++    auto value = [&](const std::string& query) {
++        sqlite3_stmt* st = nullptr;
++        int64_t result = -1;
++        if (sqlite3_prepare_v2(db, query.c_str(), -1, &st, nullptr) == SQLITE_OK &&
++            sqlite3_step(st) == SQLITE_ROW) result = sqlite3_column_int64(st,0);
++        sqlite3_finalize(st);
++        return result;
++    };
++    const int64_t bytes = value("SELECT sum(length(data)) FROM payloads");
++    CHECK(bytes > 0);
++    CHECK_EQ(value("SELECT written_bytes FROM traffic WHERE label='"+a+"'"),bytes);
++    CHECK_EQ(value("SELECT written_bytes FROM traffic WHERE label='"+b+"'"),0);
++    CHECK_EQ(value("SELECT read_bytes FROM traffic WHERE label='"+b+"'"),
++             value("SELECT size FROM objects WHERE store=0 AND slot=0"));
++    CHECK_EQ(value("SELECT read_bytes FROM traffic WHERE label='"+a+"'"),0);
++    CHECK_EQ(value("SELECT count(*) FROM traffic"),2);
++    sqlite3_close(db);
++    auto bad = c;
++    bad.fp.add("abi","other");
++    CHECK(t.open(bad)!=RAD_OK);
++    CHECK_OK(t.open(c));
++    CHECK_EQ(t.saved_sessions().size(),(size_t)2);
++    CHECK(!std::filesystem::exists(c.dir+"/blocks.bin"));
++}
++
++TEST(chat_store_grows_until_reserve_and_preserves_committed_snapshot) {
++    auto c=cfg(fresh("chat-full"),1,1);
++    c.chat_store = true;
++    DiskTier t;
++    CHECK_OK(t.open(c));
++    Aligned src(c.block_pitch), ck(c.ckpt_pitch);
++    int32_t toks[4] = {1,2,3,4};
++    t.put_block(K(1),{},0,toks,4,src.at(0),0);
++    t.put_ckpt(K(1),4,ck.at(0),0);
++    t.remember_session("coherence-"+std::string(64,'a'),K(1));
++    t.quiesce();
++    for (int i=2; i<45; ++i) {
++        fill(src.at(0), i);
++        t.put_block(K(i),{},0,toks,4,src.at(0),0);
++        t.quiesce();
++        if (!t.has(KJ_BLOCKS,K(i))) break;
++    }
++    CHECK(t.has(KJ_BLOCKS,K(44)));
++    t.close();
++    // Simulate a full disk without touching real free space.
++    c.keep_free_bytes = 1LL << 62;
++    CHECK_OK(t.open(c));
++    const auto written_before = t.stats().bytes_written.load();
++    t.put_block(K(45),{},0,toks,4,src.at(0),0);
++    t.remember_session("coherence-"+std::string(64,'b'),K(1));
++    t.quiesce();
++    CHECK_EQ(t.stats().bytes_written.load(),written_before);
++    CHECK(!t.has(KJ_BLOCKS,K(45)));
++    t.close();
++    c.keep_free_bytes = 0;
++    CHECK_OK(t.open(c));
++    CHECK(t.has(KJ_BLOCKS,K(44)));
++    CHECK_EQ(t.saved_sessions().size(),(size_t)1);
++    CHECK(t.has(KJ_BLOCKS,K(1)));
++    CHECK(t.has(KJ_CKPTS,K(1)));
++}

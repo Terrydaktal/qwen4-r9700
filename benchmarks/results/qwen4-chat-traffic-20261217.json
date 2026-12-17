@@ -1,0 +1,77 @@
+{
+  "build": {
+    "binaries": {
+      "libr4d.so": "7f5ab9b8d246f010f77f9eeda5918a38aee0126c673237da5f9e52d880213d3c",
+      "libsqlite3.so.0": "85265a9d4afca6f4b325ceb078b669c754fb881abed4cafe91ccebe9d625d975",
+      "qwen4exp_fp8.so": "d18b96dea80b239ec37f3440b4d184ff7fc81b6cd01bec7e6175395604bbfacd",
+      "radiance": "52138b656ef4620af0bed7bef25d98555b20519fa96d4d020991ff38389610e8"
+    },
+    "cmake_cache": "a6346f6588f5576e5b545bcf1a340a4e2cbfee7bebd833ea88cd28f3401ca53d",
+    "compiler": "AMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git d6f6cb691863e9258034ab48c1dfce21689d5606)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /opt/rocm/core-10.1/lib/llvm/bin\nConfiguration file: /opt/rocm/core-10.1/lib/llvm/bin/clang++.cfg",
+    "gpu_arch": "gfx1201",
+    "image": "e97f9da052d59a3e36958dfab4c6e2111372786810eaba317305884c8fba37c9",
+    "patch_evidence": "verified against baseline",
+    "patches": {
+      "chat-snapshots.patch": "b2ad139253db4e85dfc56178d9d8fd3fc0993983b7fbbd3cfbb42f167b0196d6",
+      "edit-argument-previews.patch": "fecd4c9a5ed7cc84bbde1a89dd4598f06ac1c42ed43f76da774cde94532ef2f5",
+      "foreground-cache-writeback.patch": "2326612700118c15f408451f5dd9219063278eac1ba967c4753c1ef4f741594c",
+      "generated-token-continuation.patch": "0df32c6ddf82d441c16cb52771387307521b829f95daf9a4567374f7f917dfaa",
+      "image-cache-preview.patch": "94206a6df36d4d1c882047b6067b3296c4484c8ec17a262512408dd1245e7178",
+      "media-text-prefix-cache.patch": "dca8ca56b2df2dfd3c3bfa27f10baa4ebd017502c0917932720667796a822583",
+      "native.patch": "dd0f6b0148696e753e4a9c1d8edb711962b7979978a24cd20af81eb2797f4372",
+      "request-ownership-and-admission.patch": "4c3f8171f2113ae9c173a46ee782d20bbd5c36b6378409ef2aaa217f9ef7af19",
+      "response-end-host.patch": "f4eac3729ad3bc5f04458c928ce12eb63997fda385588cd285ba36a8f6254839",
+      "response-end-kernels.patch": "fa13b1503546f23328468a9171fad770774875a2d326b8ee8405344d2322d90b",
+      "response-end-long-prefill.patch": "777fcfbca33fd32c3eb1ef57d1a372959db91aae7c7303c9b1f05a5a82f2c987",
+      "response-end-segmented-prefill.patch": "885446437df64460640f2c50c88d1da3ec4ae8f6d28fb95722e429f2c561ed00",
+      "tool-image-prefill.patch": "845519f10cbf447f65ef8a425b280855b3de30cfb4c8fa72dc623aacf8846127"
+    },
+    "plugin_runtime": "/data/.cache/qwen4-traffic.2P7yFb6m/plugins",
+    "profile": "production",
+    "source_revision": "9daa52a91e309dd98982d2e9cb3209eae2bbc734",
+    "targets": [
+      "radiance",
+      "kvdisk_test"
+    ]
+  },
+  "build_manifest_sha256": "b518402e90b7d715ea06d6a41e567de7b79d0ddff9239555010e9af37dd9dc45",
+  "deployment_id": "edf8c68205ef5a2cc1eaa764e1c9382781d2835ef2b05d8198c01f47f31bd536",
+  "fingerprint": "bfa1a6e318627dd930bcda654b6a31253c656648a14ef5464772ccaf63b04f71",
+  "hashes": {
+    "../edit-preview-814e174060312947/radiance": "814e174060312947e9c457c6c0ca4f586b321e83d3e2aa58266a4aa22e73b680",
+    "libr4d.so": "7f5ab9b8d246f010f77f9eeda5918a38aee0126c673237da5f9e52d880213d3c",
+    "libsqlite3.so.0": "85265a9d4afca6f4b325ceb078b669c754fb881abed4cafe91ccebe9d625d975",
+    "qwen4exp_fp8.so": "d18b96dea80b239ec37f3440b4d184ff7fc81b6cd01bec7e6175395604bbfacd",
+    "radiance": "52138b656ef4620af0bed7bef25d98555b20519fa96d4d020991ff38389610e8",
+    "radiance.yaml": "d09e34417aa8e1603be7be6b5d4afdc593aac9533dcfb8305fa5399a88aa76f3"
+  },
+  "keep_free_gib": 24,
+  "manifests_verified": 3,
+  "native_tests": {
+    "cases": 9,
+    "checks": 15129
+  },
+  "previous_release": "chat-store-4fc1fd80ad16e9f6",
+  "previous_unit_sha256": "0acd42588f3ffcace795a7bdf4d373c7293a3eeeefab1aa640215d67cf28c1b9",
+  "qwen4_deployed_manifest_sha256": "d258aba670db5f7782926846d8542bfae51ec07955481ab2281efd1aced6b126",
+  "qwen4_runtime": "/mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/chat-traffic-52138b656ef4620a",
+  "qwen4_service": "/mnt/ai-nvme/llm/qwen/services/qwen4/releases/chat-traffic-52138b656ef4620a",
+  "release": "chat-traffic-52138b656ef4620a",
+  "retained_release": "edit-preview-814e174060312947",
+  "rollback_pool": "/mnt/ai-nvme/llm/qwen/snapshots/qwen4/edit-preview-814e174060312947",
+  "startup_seconds": 19,
+  "store_budget_gib": null,
+  "tier_path": "/mnt/ai-nvme/llm/qwen/snapshots/qwen4/chat-snapshots-c802a6df3f681fc1",
+  "traffic": {
+    "aimgr_read_bytes": 2597223819,
+    "radiance_read_bytes": 2597223819,
+    "recording_since": "2026-12-17T01:06:11Z",
+    "scope": "Stored payload bytes only. No historical backfill.",
+    "successful_live_prefetches": 3,
+    "verification_failures": 0,
+    "write_validation": "Isolated native store tests",
+    "written_bytes_at_verification": 0
+  },
+  "unchanged_manifests": true,
+  "verified_live_unit_sha256": "0a7b6327129dcfb7022a3d9a4b670838501ea6c488ee29ed492d3f4a7c3cd450"
+}
