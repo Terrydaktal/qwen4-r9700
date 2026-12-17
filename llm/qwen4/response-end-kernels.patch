@@ -1,0 +1,1718 @@
+diff --git a/abi/rad_op_schemas.h b/abi/rad_op_schemas.h
+--- a/abi/rad_op_schemas.h
++++ b/abi/rad_op_schemas.h
+@@ -1,7 +1,7 @@
+ /* rad_op_schemas.h -- canonical op schema table shared by the core kernel libraries.
+  *
+  * Every kernel plugin loaded together must declare every shared op with identical parameters and
+- * operands (core/plugin/loader.cpp, schema_same). Keeping the 370 op schemas once here in abi/
++ * operands (core/plugin/loader.cpp, schema_same). Keeping the op schemas once here in abi/
+  * (installed into radiance::abi for out-of-tree builds) eliminates 5x duplication across libref,
+  * libavx, libr4d, libhalo and libr3d and makes cross-library schema drift impossible.
+  *
+@@ -598,6 +598,19 @@
+ static const RadOperandSpec kRadSo_294[] = { RAD_SO_IO("q"), RAD_SO_IN("positions"), RAD_SO_WGT("q_w") };
+ static const RadOperandSpec kRadSo_295[] = { RAD_SO_IO("h"), RAD_SO_WGT("w"), RAD_SO_WGT("mix_down"), RAD_SO_WGT("mix_up"), RAD_SO_WGTO("inject_w"), RAD_SO_IO("x"), RAD_SO_OUTO("inj"), RAD_SO_OUTO("q"), RAD_SO_OUTO("scale"), RAD_SO_OUTO("rq"), RAD_SO_OUTO("rscale"), RAD_SO_IN("inj_prev") };
+ 
++/* A prefill commits the complete sequence to its single state slot. The two state inputs are
++ * independently indexed and has_init=0 discards either slot's previous occupant. */
++static const RadParamSpec kGdnRecurrentPrefillParams[] = {
++    RAD_SP_I("M"), RAD_SP_I("head_k"), RAD_SP_I("head_v"), RAD_SP_I("conv_width"),
++    RAD_SP_IO("n_head_v"), RAD_SP_FO("scale"), RAD_SP_FO("eps"), RAD_SP_FO("l2_eps"),
++    RAD_SP_FO("softplus_thr"), RAD_SP_SO("act")
++};
++static const RadOperandSpec kGdnRecurrentPrefillOperands[] = {
++    RAD_SO_IN("x"), RAD_SO_WGT("conv_w"), RAD_SO_WGTO("conv_b"), RAD_SO_IO("conv_state"),
++    RAD_SO_IN("conv_idx"), RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_WGT("A_log"),
++    RAD_SO_WGT("dt_bias"), RAD_SO_IO("state"), RAD_SO_IN("state_idx"), RAD_SO_IN("has_init"),
++    RAD_SO_IN("cu"), RAD_SO_IN("z"), RAD_SO_WGT("norm_w"), RAD_SO_OUT("o")
++};
+ static const RadOpSchema kRadOpSchemas[] = {
+     { "act_mul", RAD_SCH_ARR(kRadSp_0), RAD_SCH_ARR(kRadSo_0), "y = act(a) * b, `act` \\\"silu\\\", \\\"gelu\\\" (exact erf), \\\"gelu_tanh\\\", \\\"sigmoid\\\", \\\"quick_gelu\\\" or \\\"relu\\\" (relu(x)^2 with one tensor in both operands). The activation is rounded to y's dtype before the product, which is the unfused pair. `a` and `b` may be column slices of one fused row." },
+     { "add", RAD_SCH_ARR(kRadSp_1), RAD_SCH_ARR(kRadSo_0), "y = a + b. An operand carrying exactly n elements against a taller output broadcasts along rows; nothing else broadcasts. With `div`, y = rd(rd(a + b) / div), rd y's dtype: the last sum of a mean taken pairwise." },
+@@ -709,6 +722,7 @@
+     { "gather_rows2", RAD_SCH_ARR(kRadSp_31), RAD_SCH_ARR(kRadSo_83), "y[i] = idx[i] >= 0 ? a[idx[i]] : b[-1 - idx[i]]: a sequence assembled from two sources." },
+     { "gdn_chunk_scan", RAD_SCH_ARR(kRadSp_76), RAD_SCH_ARR(kRadSo_84), "The chunked scan: W = beta(V - e^g K S^T), V' = A W, O = scale e^g Q S^T + sA V', S = e^{g_last} S + V'^T(e^{g_last-g} K). h0 and ht are [N, heads, head_v, head_k] and both are optional-ish: a null h0 is a zero initial state." },
+     { "gdn_conv_prep", RAD_SCH_ARR(kRadSp_77), RAD_SCH_ARR(kRadSo_85), "The gated-delta-net prefill preamble: depthwise causal conv with silu and its state cache, the q/k/v split, the l2 norm over each q and k head, the gate with its per-chunk cumsum, and beta. `a` and `b_gate` carry the gate and beta projections; absent, they are the last 2*head_v_count columns of the fused `x` row [q|k|v|a|b]. `cache_idx` names the conv-state slot per sequence -- without it the state is indexed by the batch's sequence number, which a paged conv cache cannot be -- and a zero entry in `has_init` means that slot holds no history, so the window in front of the sequence's first token is zeros rather than whatever the slot last held." },
++    { "gdn_conv_recurrent_prefill", RAD_SCH_ARR(kGdnRecurrentPrefillParams), RAD_SCH_ARR(kGdnRecurrentPrefillOperands), "Sequential prefill with verify's convolution, delta-rule update and gated norm. Commits the last FP32 state and three convolution inputs directly to each sequence's slots." },
+     { "gdn_conv_recurrent_update", RAD_SCH_ARR(kRadSp_78), RAD_SCH_ARR(kRadSo_86), "gdn_conv_update followed by gdn_recurrent_update, with q, k and v never written: the operands are the convolution's (`conv_idx` is its state_idx) and then the recurrence's without those three. The rolling-window and state contracts are the two ops' own." },
+     { "gdn_conv_recurrent_update_had", RAD_SCH_ARR(kRadSp_79), RAD_SCH_ARR(kRadSo_87), "gdn_conv_recurrent_update whose `o_q` / `o_scale` are had_quant_act_i8g's codes of `o` (int8, a 128-wide Hadamard before the per-(token, head) amax), for an out projection stored rotated (i8a8h). Byte-identical to gdn_conv_recurrent_update followed by had_quant_act_i8g. `group` 256 is IQ8R's: one scale per two value heads (`o_scale` [tokens, n_head_v / 2]), each head still rotated on its own." },
+     { "gdn_conv_recurrent_update_had_tree", RAD_SCH_ARR(kRadSp_79), RAD_SCH_ARR(kRadSo_88), "gdn_conv_recurrent_update_tree with gdn_conv_recurrent_update_had's codes (and its `group`)." },
+diff --git a/abi/rad_qwen4_cache_math.h b/abi/rad_qwen4_cache_math.h
+new file mode 100644
+--- /dev/null
++++ b/abi/rad_qwen4_cache_math.h
+@@ -0,0 +1,17 @@
++#pragma once
++
++#include <cstdlib>
++#include <cstring>
++
++/* Select the qualified arithmetic as a unit in a dedicated Qwen4 worker. Returning
++ * zero preserves the default kernel selection in every other process. The split
++ * count is part of the disk checkpoint identity because it changes attention sums. */
++inline int rad_qwen4_cache_splits() {
++    static const int splits = [] {
++        const char* mode = std::getenv("RADIANCE_QWEN4_CACHE_MATH");
++        if (mode && std::strcmp(mode, "split1") == 0) return 1;
++        if (mode && std::strcmp(mode, "split8") == 0) return 8;
++        return 0;
++    }();
++    return splits;
++}
+diff --git a/arch/common/rad_block_gdn_q.h b/arch/common/rad_block_gdn_q.h
+--- a/arch/common/rad_block_gdn_q.h
++++ b/arch/common/rad_block_gdn_q.h
+@@ -57,6 +57,7 @@
+          * libr4d's r4d_gdn_gated_rmsnorm (`gn_act`) and `gdn_recurrent_update` implement both.
+          * "silu" or "sigmoid"; anything else is refused. */
+         const char* act    = "silu";
++        bool exact_prefill = false;
+         /* Uneven head split (rad_weight_shard_span_parts). n_head_k / n_head_v are this rank's;
+          * k_first / v_first are its first heads within the container's n_head_k_all /
+          * n_head_v_all. k_first < 0 means the plain even row shard. Three ranks over 16 K heads
+@@ -128,6 +129,7 @@
+      * convolution in the recurrent update's prologue. The pair is declared either way; cr_rows is
+      * the widest decode window the fold serves. */
+     rad_op  op_cr = 0;
++    rad_op  op_exact_prefill = 0;
+     /* Whether op_cr writes the out projection's codes; otherwise q_o follows it. */
+     bool    cr_codes = false;
+     int64_t cr_rows = 0;
+@@ -219,6 +221,7 @@
+     const int64_t conv_dim = cfg.conv_dim();
+     const int64_t ab_dim   = cfg.ab_dim();
+ 
++    if (bf16_pack && cfg.exact_prefill) return RAD_E_UNSUPPORTED;
+     if (bf16_pack) {
+         const int64_t in_dim = cfg.in_dim();
+         RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.attn_norm.weight", l),  s.norm));
+@@ -418,6 +421,18 @@
+                       RAD_WEIGHTS(w_out_norm)),
+                   {w.o.x, w.in.x}, {w.o.x});
+ 
++    if (cfg.exact_prefill) {
++        if (!rad_op_declared(b, "gdn_conv_recurrent_prefill")) return RAD_E_UNSUPPORTED;
++        op_exact_prefill = rw(b, RAD_OP(b, "gdn_conv_recurrent_prefill",
++                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
++                                    RAD_INT("head_v", cfg.head_v), RAD_INT("conv_width", cfg.conv_width),
++                                    RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
++                                    RAD_F64("eps", g.eps), RAD_STR("act", cfg.act)),
++                         RAD_WEIGHTS(w_conv, w_a_log, w_dt_bias, w_out_norm)),
++                     {w.in.x, w.ab}, {w.o.x});
++        if (!op_exact_prefill || !rad_op_resolved(b, op_exact_prefill)) return RAD_E_UNSUPPORTED;
++    }
++
+     /* ---- the recurrent path. */
+     op_conv_update = rw(b, RAD_OP(b, "gdn_conv_update",
+                             RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok),
+@@ -610,6 +625,18 @@
+         return;
+     }
+ 
++    auto issue_exact_prefill = [&](const int32_t* cu, const int32_t* context, int64_t seq0,
++                                    int64_t seqs, int64_t rows) {
++        RAD_ISSUE_N(c, op_exact_prefill, rows,
++                    bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
++                    praw(cv_idx ? cv_idx + seq0 : nullptr, RAD_I32, seqs),
++                    bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T), RAD_W(w_a_log), RAD_W(w_dt_bias),
++                    kv_cache(kv_state, layer),
++                    praw2(st_idx ? st_idx + seq0 * st_w : nullptr, RAD_I32, seqs, st_w),
++                    praw(context, RAD_I32, seqs), praw(cu, RAD_I32, seqs + 1),
++                    bcol(w.in.x, conv_dim, v_dim, T), RAD_W(w_out_norm), brows(w.o.x, T));
++    };
++
+     /* One prefill sequence in two pieces (ArPieces::cu): the whole block a piece at a time, each
+      * piece the chunk a span of 1 makes (the projection over its rows; the convolution, solve and
+      * scan over its bounds, with the state handed on through the cache; the gated norm, quantiser
+@@ -626,26 +653,30 @@
+             in.step(c, w.h, w.in.x, T, r0, n);
+             RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
+                         brow_slice(w.ab, r0, n, 2 * H));
+-            RAD_ISSUE_N(c, op_conv_prep, n,
+-                        bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
+-                        RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
+-                        bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
+-                        praw(cv_idx, RAD_I32, 1), praw(batch->positions + r0, RAD_I32, 1),
+-                        brows(w.q, T), brows(w.k, T), brows(w.v, T),
+-                        brows(w.gdec, T), brows(w.beta, T));
+-            RAD_ISSUE_N(c, op_kkt, n,
+-                        brows(w.k, T), brows(w.beta, T), brows(w.gdec, T),
+-                        praw(cu, RAD_I32, 2), brows(w.kkt, T));
+-            RAD_ISSUE_N(c, op_scan, n,
+-                        brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
+-                        brows(w.gdec, T), brows(w.beta, T),
+-                        kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
+-                        brows(w.o.x, T), kv_cache(kv_state, layer),
+-                        praw2(st_idx, RAD_I32, 1, st_w));
+-            RAD_ISSUE_N(c, op_gnorm, n,
+-                        brow_slice(w.o.x, r0, n, v_dim),
+-                        bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
+-                        RAD_W(w_out_norm), brow_slice(w.o.x, r0, n, v_dim));
++            if (op_exact_prefill) {
++                issue_exact_prefill(cu, batch->positions + r0, 0, 1, n);
++            } else {
++                RAD_ISSUE_N(c, op_conv_prep, n,
++                            bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
++                            RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
++                            bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
++                            praw(cv_idx, RAD_I32, 1), praw(batch->positions + r0, RAD_I32, 1),
++                            brows(w.q, T), brows(w.k, T), brows(w.v, T),
++                            brows(w.gdec, T), brows(w.beta, T));
++                RAD_ISSUE_N(c, op_kkt, n,
++                            brows(w.k, T), brows(w.beta, T), brows(w.gdec, T),
++                            praw(cu, RAD_I32, 2), brows(w.kkt, T));
++                RAD_ISSUE_N(c, op_scan, n,
++                            brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
++                            brows(w.gdec, T), brows(w.beta, T),
++                            kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
++                            brows(w.o.x, T), kv_cache(kv_state, layer),
++                            praw2(st_idx, RAD_I32, 1, st_w));
++                RAD_ISSUE_N(c, op_gnorm, n,
++                            brow_slice(w.o.x, r0, n, v_dim),
++                            bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
++                            RAD_W(w_out_norm), brow_slice(w.o.x, r0, n, v_dim));
++            }
+             q_o.step(c, T, r0, n);
+             out.step(c, w.o, w.h.x, T, r0, n);
+             if (p == 0) pieces->hand(r0, n);
+@@ -771,23 +802,27 @@
+         for (int64_t p = 0; p < 2; ++p) {
+             const int64_t n = p == 0 ? ck : T - ck;
+             const int32_t* cu = batch->ckpt_cu + p;
+-            RAD_ISSUE_N(c, op_conv_prep, n,
+-                        bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
+-                        RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
+-                        bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
+-                        praw(cv_idx, RAD_I32, 1),
+-                        praw(p == 0 ? batch->ctx_lens : batch->positions + ck, RAD_I32, 1),
+-                        brows(w.q, T), brows(w.k, T), brows(w.v, T),
+-                        brows(w.gdec, T), brows(w.beta, T));
+-            RAD_ISSUE_N(c, op_kkt, n,
+-                        brows(w.k, T), brows(w.beta, T), brows(w.gdec, T),
+-                        praw(cu, RAD_I32, 2), brows(w.kkt, T));
+-            RAD_ISSUE_N(c, op_scan, n,
+-                        brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
+-                        brows(w.gdec, T), brows(w.beta, T),
+-                        kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
+-                        brows(w.o.x, T), kv_cache(kv_state, layer),
+-                        praw2(st_idx, RAD_I32, 1, st_w));
++            if (op_exact_prefill) {
++                issue_exact_prefill(cu, p == 0 ? batch->ctx_lens : batch->positions + ck, 0, 1, n);
++            } else {
++                RAD_ISSUE_N(c, op_conv_prep, n,
++                            bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
++                            RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
++                            bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
++                            praw(cv_idx, RAD_I32, 1),
++                            praw(p == 0 ? batch->ctx_lens : batch->positions + ck, RAD_I32, 1),
++                            brows(w.q, T), brows(w.k, T), brows(w.v, T),
++                            brows(w.gdec, T), brows(w.beta, T));
++                RAD_ISSUE_N(c, op_kkt, n,
++                            brows(w.k, T), brows(w.beta, T), brows(w.gdec, T),
++                            praw(cu, RAD_I32, 2), brows(w.kkt, T));
++                RAD_ISSUE_N(c, op_scan, n,
++                            brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
++                            brows(w.gdec, T), brows(w.beta, T),
++                            kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
++                            brows(w.o.x, T), kv_cache(kv_state, layer),
++                            praw2(st_idx, RAD_I32, 1, st_w));
++            }
+             if (p == 0) {
+                 rad_ckpt_snap(c, kv_state, layer);
+                 rad_ckpt_snap(c, kv_conv, layer);
+@@ -795,7 +830,9 @@
+         }
+     }
+     if (P > 0) {
+-        if (!ck_split) {
++        if (!ck_split && op_exact_prefill) {
++            issue_exact_prefill(batch->cu_seqlens + D, batch->ctx_lens + D, D, P, PT);
++        } else if (!ck_split) {
+         RAD_ISSUE(c, op_conv_prep,
+                   bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log), RAD_W(w_dt_bias),
+                   kv_cache(kv_conv, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+@@ -817,7 +854,7 @@
+         if (cut) {
+             for (int64_t r0 = 0; r0 < T; r0 += pieces->rows) {
+                 const int64_t n = T - r0 < pieces->rows ? T - r0 : pieces->rows;
+-                RAD_ISSUE_N(c, op_gnorm, n,
++                if (!op_exact_prefill) RAD_ISSUE_N(c, op_gnorm, n,
+                             brow_slice(w.o.x, r0, n, v_dim),
+                             bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
+                             RAD_W(w_out_norm), brow_slice(w.o.x, r0, n, v_dim));
+@@ -829,7 +866,7 @@
+         }
+         /* Per token, so a row slice over the prefill rows only; the recurrent kernel already
+          * gated the decode rows. */
+-        RAD_ISSUE_N(c, op_gnorm, PT,
++        if (!op_exact_prefill) RAD_ISSUE_N(c, op_gnorm, PT,
+                     brow_slice(w.o.x, DT, PT, v_dim),
+                     bcol_at(w.in.x, DT, in_w, conv_dim, v_dim, PT),
+                     RAD_W(w_out_norm), brow_slice(w.o.x, DT, PT, v_dim));
+diff --git a/arch/qwen4exp_fp8/qwen4exp_fp8.cpp b/arch/qwen4exp_fp8/qwen4exp_fp8.cpp
+--- a/arch/qwen4exp_fp8/qwen4exp_fp8.cpp
++++ b/arch/qwen4exp_fp8/qwen4exp_fp8.cpp
+@@ -87,6 +87,7 @@
+ #include <vector>
+ 
+ #include <arch/rad_arch.h>
++#include <rad_qwen4_cache_math.h>
+ #include <rad_prefill_split.h>
+ #include <arch/rad_block_attn_gated_q.h>
+ #include <arch/rad_block_dflash2.h>
+@@ -650,6 +651,7 @@
+     /* ---- the delta net. */
+     {
+         GdnQ::Config& gc = m.gcfg;
++        gc.exact_prefill = rad_qwen4_cache_splits() != 0;
+         const int64_t nk = meta_int2(meta, "qwen4exp.ssm.key_head_count",
+                                      "linear_num_key_heads", 0);
+         const int64_t nv = meta_int2(meta, "qwen4exp.ssm.value_head_count",
+diff --git a/core/engine.cpp b/core/engine.cpp
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -1,3 +1,4 @@
++#include <rad_qwen4_cache_math.h>
+ /* engine.cpp -- the step loop and the server: Engine construction, the per-rank threads, the
+  * step loop and the server it runs under. Bring-up, the drafters and the buffer probe live in
+  * their own files (engine_priv.h).
+@@ -3665,6 +3666,10 @@
+         std::strcmp(meta_.arch_id, "qwen4exp") == 0 && draft_store_.enabled() &&
+         rad_dev_props(ranks_[0]->device, &response_props) == RAD_OK &&
+         std::strncmp(response_props.arch, "gfx12", 5) == 0;
++    if (response_end_enabled_ && !rad_qwen4_cache_splits()) {
++        RAD_ERR("Qwen4 response-end checkpoints require a qualified RADIANCE_QWEN4_CACHE_MATH setting");
++        return RAD_E_INVAL;
++    }
+     if (response_end_enabled_) {
+         static_cast<PCBinding<PrefixCache>*>(pc_iface_.get())->response_end_capture_fn =
+             [this](uint64_t seq, int32_t slot, int64_t pos, int32_t rows, bool prefill,
+diff --git a/core/engine_bringup.cpp b/core/engine_bringup.cpp
+--- a/core/engine_bringup.cpp
++++ b/core/engine_bringup.cpp
+@@ -1,3 +1,4 @@
++#include <rad_qwen4_cache_math.h>
+ /* engine_bringup.cpp -- everything the Engine does once, in order: devices, the container's
+  * metadata, the plugins, declare, the placement plan, the weights, the KV pools, the rank threads
+  * and the vocabulary. Each numbered section is one component doing its own job.
+@@ -7257,6 +7258,8 @@
+     const std::string build = build_identity();
+     if (build.empty()) return off("the configured snapshot reference failed verification");
+     fp.add("build", build);
++    if (const int splits = rad_qwen4_cache_splits())
++        fp.add("qwen4_response_end_math", "v1/splits=" + std::to_string(splits));
+     fp.add("container", file_identity(cfg_.model));
+     fp.add("model", fmt("%s/%s/%s/layers=%lld", meta_.name ? meta_.name : "", meta_.arch_id ? meta_.arch_id : "",
+                         meta_.quant ? meta_.quant : "", (long long)meta_.n_layers));
+diff --git a/docs/OPS.md b/docs/OPS.md
+--- a/docs/OPS.md
++++ b/docs/OPS.md
+@@ -356,6 +356,7 @@
+ | `gdn_kkt_solve` | `M`(range) `head_k` `chunk`/der | `k`, `beta`, `g`, `cu` → `A` |
+ | `gdn_chunk_scan` | `M`(range) `head_k` `head_v` `chunk`/der `scale`:f64/opt `state_fp16`/opt | `q`,`k`,`v`,`A`,`g`,`beta`,`h0`?,`cu` → `o`, `ht`?; `state_idx`? |
+ | `gdn_recurrent_update` | `q_len`(range) `head_k` `head_v` `n_head_v`/opt `scale`:f64/opt `eps`:f64/opt `l2_eps`:f64/opt `softplus_thr`:f64/opt `act`:str/opt `state_fp16`/opt `state_form`:str/opt | `q`,`k`,`v`,`a`,`b`,`A_log`w,`dt_bias`w,`state`:inout,`state_idx`,`num_accepted`,`cu`,`z`?,`norm_w`w? → `o`,`o_q`?,`o_scale`? |
++| `gdn_conv_recurrent_prefill` | `M`(range) `head_k` `head_v` `conv_width` `n_head_v`/opt `scale`:f64/opt `eps`:f64/opt `l2_eps`:f64/opt `softplus_thr`:f64/opt `act`:str/opt | `x`,`conv_w`w,`conv_b`w?,`conv_state`:inout,`conv_idx`,`a`,`b`,`A_log`w,`dt_bias`w,`state`:inout,`state_idx`,`has_init`,`cu`,`z`,`norm_w`w → `o`. A zero `has_init` starts from zero. Each sequence commits its final state and last three raw convolution inputs. |
+ | `gdn_conv_recurrent_update` | `q_len`(range) `head_k` `head_v` `conv_width` `n_head_v`/opt `scale`:f64/opt `eps`:f64/opt `l2_eps`:f64/opt `softplus_thr`:f64/opt `act`:str/opt `state_fp16`/opt `state_form`:str/opt | `x`, `conv_w`w, `conv_b`w?, `conv_state`:inout, `conv_idx`, `a`,`b`,`A_log`w,`dt_bias`w,`state`:inout,`state_idx`,`num_accepted`,`cu`,`z`,`norm_w`w → `o`,`o_q`?,`o_scale`? |
+ | `gdn_conv_recurrent_update_had` | `q_len`(range) `head_k` `head_v` `conv_width` `n_head_v`/opt `scale`:f64/opt `eps`:f64/opt `l2_eps`:f64/opt `softplus_thr`:f64/opt `act`:str/opt `state_fp16`/opt `state_form`:str/opt `group`/opt | `x`, `conv_w`w, `conv_b`w?, `conv_state`:inout, `conv_idx`, `a`,`b`,`A_log`w,`dt_bias`w,`state`:inout,`state_idx`,`num_accepted`,`cu`,`z`,`norm_w`w → `o`,`o_q`,`o_scale` |
+ | `gdn_conv_update_tree` | as `gdn_conv_update` | as `gdn_conv_update`; `spec_parent` |
+diff --git a/libr4d/CMakeLists.txt b/libr4d/CMakeLists.txt
+--- a/libr4d/CMakeLists.txt
++++ b/libr4d/CMakeLists.txt
+@@ -111,6 +111,7 @@
+   "r4d_gdn_chunk_scan_k128_v128_c64_bf16|-mcumode"
+   "r4d_gdn_kkt_solve_k128_c64_bf16|"
+   "r4d_gdn_recurrent_update_k128_v128_bf16_fp32state|"
++  "r4d_gdn_recurrent_prefill_k128|"
+   # The hyper-connection gated residual (in place of pre-norm plus residual add). hc_read is two
+   # launches behind one entry point: the mix depends on every column of the low-rank waist, so it
+   # needs a grid-wide barrier.
+diff --git a/libr4d/r4d_attn_paged_gqa8.hip b/libr4d/r4d_attn_paged_gqa8.hip
+--- a/libr4d/r4d_attn_paged_gqa8.hip
++++ b/libr4d/r4d_attn_paged_gqa8.hip
+@@ -1,3 +1,5 @@
++#include <rad_qwen4_cache_math.h>
++#include <cstdlib>
+ // R4D paged attention dispatch at eight queries per KV head, head_dim 256 and 128.
+ //
+ // Instantiations of the h256/gqa6 kernel templates (templated on head_dim and gqa), for the gqa-8
+@@ -148,9 +150,15 @@
+ }
+ 
+ // ---- decode ------------------------------------------------------------------------------------
+-// The h256/gqa6 split law (r4d_decode_splits).
++/* Batch size must not change the partition of a Qwen4 sparse attention row. */
++static int g8_runtime_splits(const R4DArgs* a) {
++#if G8_BLOCK_SIZE == 4 && R4D_ATTN_H256 && R4D_ATTN_GQA == 8
++    if (const int splits = rad_qwen4_cache_splits()) return splits;
++#endif
++    return r4d_decode_splits(a, G8_D_TILE);
++}
+ static long g8_decode_scratch_bytes(const R4DArgs* a) {
+-    return r4d_decode_scratch(a, r4d_decode_splits(a, G8_D_TILE), G8_D_OPT);
++    return r4d_decode_scratch(a, g8_runtime_splits(a), G8_D_OPT);
+ }
+ 
+ #if G8_USEL
+@@ -284,7 +292,7 @@
+     const int rows = a->q_len * G8_GQA;
+     if (rows > G8_MAX_DECODE_ROWS) return -4;
+     const int nw = (rows + 15) / 16;
+-    int splits = r4d_decode_splits(a, G8_D_TILE);
++    int splits = g8_runtime_splits(a);
+ 
+     /* The prefill form (r4d_attn_usel.h): the union builder, the tiled attention and the decode
+      * kernel for the tiles handed back, each row's partial its one segment; then the merge below. */
+diff --git a/libr4d/r4d_gdn_recurrent_prefill_k128.hip b/libr4d/r4d_gdn_recurrent_prefill_k128.hip
+new file mode 100644
+--- /dev/null
++++ b/libr4d/r4d_gdn_recurrent_prefill_k128.hip
+@@ -0,0 +1,346 @@
++// Sequential prefill under the gfx12 verify contract. A token updates each of its
++// head's float state rows before the next token can read that row. Convolution
++// carries are committed only after all grouped value heads finish reading them.
++#include "r4d_common.h"
++#include "r4d_gdn_args.h"
++#include "r4d_gdn_conv_tap.h"
++#include "r4d_gdn_wmma.h"
++#include <climits>
++#include <hip/hip_runtime.h>
++
++namespace {
++using bf = unsigned short;
++constexpr int K = 128, halfK = 64;
++
++struct Prefill {
++    const bf *x, *z, *a, *b, *bias;
++    const void *weight;
++    const float *alog, *dt, *norm;
++    bf *conv, *out;
++    float *state;
++    const int *ci, *si, *cu, *warm;
++    long xp, zp, abp, cp, cc, cs, cip, sp, sh, sip;
++    int H, Hg, channels, act;
++    float scale, eps, threshold;
++};
++
++template <typename W> struct Tap {
++    float w[4], old[3], bias;
++    __device__ void load(const Prefill &a, int channel, int slot, bool warm) {
++        const W *wt = static_cast<const W *>(a.weight) + (long)channel * 4;
++        bias = a.bias ? bf2f(a.bias[channel]) : 0.0f;
++#pragma unroll
++        for (int k = 0; k < 4; ++k)
++            w[k] = cp_tap(wt[k]);
++#pragma unroll
++        for (int k = 0; k < 3; ++k)
++            old[k] = warm ? bf2f(a.conv[(long)slot * a.cp + channel * a.cc + k * a.cs]) : 0.0f;
++    }
++    __device__ bf step(bf raw) {
++        const float now = bf2f(raw);
++        float acc = bias;
++#pragma unroll
++        for (int k = 0; k < 3; ++k)
++            acc += w[k] * old[k];
++        acc += w[3] * now;
++        old[0] = old[1];
++        old[1] = old[2];
++        old[2] = now;
++        return f2bf(cp_silu(acc));
++    }
++};
++
++template <typename W, bool Overlap>
++__global__ __launch_bounds__(Overlap ? 512 : 256) void recurrent_prefill(Prefill a) {
++    const int n = blockIdx.x, hv = blockIdx.y, hk = hv / (a.H / a.Hg);
++    const bool producer = Overlap && threadIdx.x >= 256;
++    const int lane = threadIdx.x & 255, row = lane >> 1, col = (lane & 1) * halfK;
++    const int cs = a.ci[n * a.cip], ss = a.si[n * a.sip], begin = a.cu[n], end = a.cu[n + 1];
++    if (cs < 0 || ss < 0 || begin == end)
++        return;
++    const bool warm = a.warm[n] > 0;
++    const int qkc = (lane < K ? hk : a.Hg + hk) * K + lane % K;
++    const int vc = (2 * a.Hg + hv) * K + lane;
++    Tap<W> qkt, vt;
++    if (!Overlap || producer)
++        qkt.load(a, qkc, cs, warm);
++    if ((!Overlap || producer) && lane < K)
++        vt.load(a, vc, cs, warm);
++
++    float *state = a.state + (long)ss * a.sp + hv * a.sh + row * K + col;
++    float h[halfK];
++#pragma unroll
++    for (int j = 0; j < halfK; ++j)
++        h[j] = !producer && warm ? state[j] : 0.0f;
++    // Short launches execute the four stages on eight waves. Longer launches
++    // dedicate eight additional waves to preparing the next tile while the first
++    // eight update the current state. Both schedules share the same arithmetic.
++    constexpr int B = Overlap ? 16 : 8;
++    constexpr int banks = Overlap ? 2 : 1;
++    __shared__ __align__(16) bf taps[banks][B][2 * K], vals[banks][B][K];
++    __shared__ float scales[banks][B][2], decay[banks][B], beta[banks][B], outputs[B][K], rms[B][8];
++    const float A = __expf(a.alog[hv]), dt = a.dt[hv];
++
++    auto prepare_inputs = [&](int base, int count, int next) __attribute__((always_inline)) {
++        if (Overlap && count == B) {
++            bf raw_qk[B], raw_v[B];
++#pragma unroll
++            for (int b = 0; b < B; ++b) {
++                const bf *raw = a.x + (long)(base + b) * a.xp;
++                raw_qk[b] = raw[qkc];
++                if (lane < K)
++                    raw_v[b] = raw[vc];
++            }
++#pragma unroll
++            for (int b = 0; b < B; ++b) {
++                taps[next][b][lane] = qkt.step(raw_qk[b]);
++                if (lane < K)
++                    vals[next][b][lane] = vt.step(raw_v[b]);
++            }
++        } else {
++            for (int b = 0; b < count; ++b) {
++                const bf *x = a.x + (long)(base + b) * a.xp;
++                taps[next][b][lane] = qkt.step(x[qkc]);
++                if (lane < K)
++                    vals[next][b][lane] = vt.step(x[vc]);
++            }
++        }
++        if (lane < count) {
++            const long idx = (long)(base + lane) * a.abp + hv;
++            const float ra = bf2f(a.a[idx]) + dt;
++            const float soft = ra > a.threshold ? ra
++                               : ra > 0.0f      ? ra + __logf(1.0f + __expf(-ra))
++                                                : __logf(1.0f + __expf(ra));
++            decay[next][lane] = __expf(-A * soft);
++            beta[next][lane] = 1.0f / (1.0f + __expf(-bf2f(a.b[idx])));
++        }
++    };
++    auto update_rows = [&](int count, int current) __attribute__((always_inline)) {
++        for (int b = 0; b < count; ++b) {
++            const float qs = scales[current][b][0], ks = scales[current][b][1], eg = decay[current][b];
++            float qq[halfK], kk[halfK], dot = 0.0f;
++#pragma unroll
++            for (int j = 0; j < halfK; ++j) {
++                qq[j] = bf2f(taps[current][b][col + j]) * qs;
++                kk[j] = bf2f(taps[current][b][K + col + j]) * ks;
++                h[j] *= eg;
++                dot += h[j] * kk[j];
++            }
++            dot += r4d_xor_lane<1>(dot);
++            const float u = (bf2f(vals[current][b][row]) - dot) * beta[current][b];
++            float on = 0.0f;
++#pragma unroll
++            for (int j = 0; j < halfK; ++j) {
++                h[j] += u * kk[j];
++                on += h[j] * qq[j];
++            }
++            on += r4d_xor_lane<1>(on);
++            if (!(lane & 1))
++                outputs[b][row] = on;
++            float s = (lane & 1) ? 0.0f : on * on;
++            s += r4d_xor_lane<16>(s);
++            s += r4d_xor_lane<8>(s);
++            s += r4d_xor_lane<4>(s);
++            s += r4d_xor_lane<2>(s);
++            s += r4d_xor_lane<1>(s);
++            if (!(lane & 31))
++                rms[b][lane >> 5] = s;
++        }
++    };
++    auto normalize_qk = [&](int count, int next) __attribute__((always_inline)) {
++        if (lane < 2 * count) {
++            float sq = 0.0f, sk = 0.0f;
++#pragma unroll
++            for (int j = 0; j < halfK; ++j) {
++                float q = bf2f(taps[next][lane >> 1][col + j]), k = bf2f(taps[next][lane >> 1][K + col + j]);
++                sq += q * q;
++                sk += k * k;
++            }
++            sq += r4d_xor_lane<1>(sq);
++            sk += r4d_xor_lane<1>(sk);
++            if (!(lane & 1)) {
++                scales[next][lane >> 1][0] = __frsqrt_rn(sq + 1e-6f) * a.scale;
++                scales[next][lane >> 1][1] = __frsqrt_rn(sk + 1e-6f);
++            }
++        }
++    };
++    auto write_outputs = [&](int base, int count) __attribute__((always_inline)) {
++        for (int b = lane >> 5; b < count; b += 8) {
++            float sum = 0.0f;
++#pragma unroll
++            for (int w = 0; w < 8; ++w)
++                sum += rms[b][w];
++            const float inv = __frsqrt_rn(sum * (1.0f / K) + a.eps);
++#pragma unroll
++            for (int v = lane & 31; v < K; v += 32) {
++                const float z = bf2f(a.z[(long)(base + b) * a.zp + hv * K + v]);
++                const float sigmoid = 1.0f / (1.0f + __expf(-z));
++                float on = outputs[b][v];
++                on *= inv * a.norm[v] * (a.act ? sigmoid : z * sigmoid);
++                a.out[((long)(base + b) * a.H + hv) * K + v] = f2bf(on);
++            }
++        }
++    };
++    if constexpr (Overlap) {
++        int current = 0;
++        for (long tile = (long)begin - B; tile < end; tile += B, current ^= 1) {
++            const int next = current ^ 1;
++            const long ahead = tile + B;
++            if (producer && ahead < end)
++                prepare_inputs(int(ahead), min(B, end - int(ahead)), next);
++            else if (!producer && tile >= begin)
++                update_rows(min(B, end - int(tile)), current);
++            __syncthreads();
++            if (producer && ahead < end)
++                normalize_qk(min(B, end - int(ahead)), next);
++            else if (!producer && tile >= begin)
++                write_outputs(int(tile), min(B, end - int(tile)));
++            __syncthreads();
++        }
++    } else {
++        for (long tile = begin; tile < end; tile += B) {
++            const int count = min(B, end - int(tile));
++            prepare_inputs(int(tile), count, 0);
++            __syncthreads();
++            normalize_qk(count, 0);
++            __syncthreads();
++            update_rows(count, 0);
++            __syncthreads();
++            write_outputs(int(tile), count);
++            __syncthreads();
++        }
++    }
++    if (!producer) {
++#pragma unroll
++        for (int j = 0; j < halfK; ++j)
++            state[j] = h[j];
++    }
++}
++
++template <typename W>
++void launch_recurrent(Prefill p, int sequences, int heads, bool overlap, hipStream_t stream) {
++    const dim3 grid(sequences, heads);
++    if (overlap)
++        hipLaunchKernelGGL((recurrent_prefill<W, true>), grid, dim3(512), 0, stream, p);
++    else
++        hipLaunchKernelGGL((recurrent_prefill<W, false>), grid, dim3(256), 0, stream, p);
++}
++
++__global__ void commit_conv(Prefill a) {
++    const int n = blockIdx.y, ch = blockIdx.x * blockDim.x + threadIdx.x;
++    const int slot = a.ci[n * a.cip], first = a.cu[n], end = a.cu[n + 1];
++    if (ch >= a.channels || slot < 0 || a.si[n * a.sip] < 0 || end == first)
++        return;
++    bf *dst = a.conv + (long)slot * a.cp + ch * a.cc;
++    bf tail[3];
++#pragma unroll
++    for (int j = 0; j < 3; ++j) {
++        const int t = end - 3 + j;
++        tail[j] = t >= first ? a.x[(long)t * a.xp + ch] : (a.warm[n] > 0 ? dst[(t - first + 3) * a.cs] : 0);
++    }
++#pragma unroll
++    for (int j = 0; j < 3; ++j)
++        dst[j * a.cs] = tail[j];
++}
++} // namespace
++
++extern "C" int r4d_rad_gdn_recurrent_prefill(const RadArgs *args, RadStream stream) {
++    const auto t = [&](int i) { return r4d_opt(args, i); };
++    const RadTensor *x = t(0), *w = t(1), *bias = t(2), *cs = t(3), *ci = t(4), *a = t(5), *b = t(6),
++                    *al = t(7), *dt = t(8), *st = t(9), *si = t(10), *warm = t(11), *cu = t(12), *z = t(13),
++                    *nw = t(14), *o = t(15);
++    if (!x || !w || !cs || !ci || !a || !b || !al || !dt || !st || !si || !cu || !z || !nw || !o)
++        return R4D_NO(RAD_E_INVAL);
++    if (!warm || args->n_t != 16)
++        return R4D_NO(RAD_E_INVAL);
++    if (r4d_geti_or(args, "head_k", 0) != K || r4d_geti_or(args, "head_v", 0) != K ||
++        r4d_geti_or(args, "conv_width", 0) != 4 || (float)r4d_getf(args, "l2_eps", 1e-6) != 1e-6f)
++        return R4D_NO(RAD_E_UNSUPPORTED);
++    if (x->rank != 2 || cs->rank != 3 || a->rank != 2 || b->rank != 2 || st->rank != 4 || o->rank != 3 ||
++        si->rank != 2 || si->shape[1] < 1 || ci->rank != 1 || warm->rank != 1 || cs->shape[2] < 3 ||
++        st->shape[2] != K || st->shape[3] != K || st->stride[3] != 1 || st->stride[2] != K ||
++        o->shape[2] != K || !r4d_contig(o) || !r4d_contig(w))
++        return R4D_NO(RAD_E_SHAPE);
++    R4D_DT(x, RAD_BF16);
++    R4D_DT(cs, RAD_BF16);
++    R4D_DT(bias, RAD_BF16);
++    R4D_DT(a, RAD_BF16);
++    R4D_DT(b, RAD_BF16);
++    R4D_DT(z, RAD_BF16);
++    R4D_DT(o, RAD_BF16);
++    R4D_DT(st, RAD_F32);
++    R4D_DT(dt, RAD_F32);
++    R4D_DT(al, RAD_F32);
++    R4D_DT(nw, RAD_F32);
++    R4D_DT(ci, RAD_I32);
++    R4D_DT(si, RAD_I32);
++    R4D_DT(warm, RAD_I32);
++    R4D_DT(cu, RAD_I32);
++    if (w->dtype != RAD_BF16 && w->dtype != RAD_F32)
++        return R4D_NO(RAD_E_DTYPE);
++    int N = 0;
++    if (seqs_of(cu, &N) != RAD_OK || N < 1 || ci->shape[0] != N || si->shape[0] != N || warm->shape[0] != N)
++        return R4D_NO(RAD_E_SHAPE);
++    if (o->shape[0] < 0 || o->shape[0] > INT_MAX || o->shape[1] < 1 || o->shape[1] > INT_MAX / K ||
++        x->shape[1] < 1 || x->shape[1] > INT_MAX)
++        return R4D_NO(RAD_E_SHAPE);
++    const int H = o->shape[1], C = x->shape[1];
++    const auto rows = o->shape[0];
++    if (H < 1 || C <= H * K || (C - H * K) % (2 * K) || H % ((C - H * K) / (2 * K)) || cs->shape[1] != C ||
++        st->shape[1] != H || a->shape[1] != H || b->shape[1] != H || x->shape[0] != rows ||
++        a->shape[0] != rows || b->shape[0] != rows || z->rank < 2 || z->shape[0] != rows ||
++        rad_tensor_numel(z) != rows * H * K || rad_tensor_numel(w) != (long)C * 4 ||
++        (bias && rad_tensor_numel(bias) != C) || rad_tensor_numel(al) != H || rad_tensor_numel(dt) != H ||
++        rad_tensor_numel(nw) != K || r4d_geti_or(args, "n_head_v", H) != H)
++        return R4D_NO(RAD_E_SHAPE);
++    const auto abp = r4d_row_pitch(a), xp = r4d_row_pitch(x), zp = r4d_row_pitch(z);
++    if (xp < C || zp < H * K || abp < H || r4d_row_pitch(b) != abp || !r4d_contig(al) || !r4d_contig(dt) ||
++        !r4d_contig(nw) || (bias && !r4d_contig(bias)) || !r4d_contig(warm))
++        return R4D_NO(RAD_E_STRIDE);
++    const int act = r4d_act_code(args, "act", "norm_act", 0);
++    if (act < 0)
++        return R4D_NO(RAD_E_INVAL);
++    Prefill p{(const bf *)x->data,
++              (const bf *)z->data,
++              (const bf *)a->data,
++              (const bf *)b->data,
++              bias ? (const bf *)bias->data : nullptr,
++              w->data,
++              (const float *)al->data,
++              (const float *)dt->data,
++              (const float *)nw->data,
++              (bf *)cs->data,
++              (bf *)o->data,
++              (float *)st->data,
++              (const int *)ci->data,
++              (const int *)si->data,
++              (const int *)cu->data,
++              (const int *)warm->data,
++              (long)xp,
++              (long)zp,
++              (long)abp,
++              (long)cs->stride[0],
++              (long)cs->stride[1],
++              (long)cs->stride[2],
++              (long)ci->stride[0],
++              (long)st->stride[0],
++              (long)st->stride[1],
++              (long)si->stride[0],
++              H,
++              (C - H * K) / (2 * K),
++              C,
++              act,
++              (float)r4d_getf(args, "scale", 1),
++              (float)r4d_getf(args, "eps", 0),
++              (float)r4d_getf(args, "softplus_thr", 20)};
++    // The first full sixteen-token tile amortizes the additional producer waves.
++    const bool overlap = rows >= 16;
++    if (w->dtype == RAD_F32)
++        launch_recurrent<float>(p, N, H, overlap, (hipStream_t)stream);
++    else
++        launch_recurrent<bf>(p, N, H, overlap, (hipStream_t)stream);
++    if (hipGetLastError() != hipSuccess)
++        return RAD_E_DEVICE;
++    hipLaunchKernelGGL(commit_conv, dim3((C + 255) / 256, N), dim3(256), 0, (hipStream_t)stream, p);
++    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
++}
+diff --git a/libr4d/r4d_gemm_i8a8.hip b/libr4d/r4d_gemm_i8a8.hip
+--- a/libr4d/r4d_gemm_i8a8.hip
++++ b/libr4d/r4d_gemm_i8a8.hip
+@@ -1,3 +1,4 @@
++#include <rad_qwen4_cache_math.h>
+ // The int8 GEMMs over a fragment-order weight with a bf16 scale per row and 128 (or 256) of K, or
+ // one per 8 / 32 rows. Both operands are int8 codes; v_wmma_i32_16x16x16_iu8 accumulates them in
+ // int32. Three tiles share one operand mapping:
+@@ -923,8 +924,9 @@
+      * rows and up keeps the narrow tile. Never slower elsewhere. A call under
+      * r4d_gemm_i8a8_pin_split_waves keeps the narrow tile too: the pin asks for the narrow
+      * tile's split, whose bytes the IQR narrow tile is compared with. */
++    const bool fold_in_order = rad_qwen4_cache_splits() && !wide;
+     const bool split_pinned = g_split_waves_force.load(std::memory_order_relaxed) != 0u;
+-    if (!split_pinned && M <= 64 && (M <= 48 || N < 8192) &&
++    if (!split_pinned && M <= 64 && (M <= 48 || N < 8192 || fold_in_order) &&
+         ((uintptr_t)c & 15u) == 0u) {
+         const uint32_t ngrp = (uint32_t)(K / grp);
+         const uint32_t knt = ((uint32_t)M + 15u) / 16u;
+@@ -946,7 +948,9 @@
+         do { if (ngrp >= 4u)      R4D_I8K_NT(4u, sb_);                                         \
+              else if (ngrp >= 2u) R4D_I8K_NT(2u, sb_);                                         \
+              else                 R4D_I8K_NT(1u, sb_); } while (0)
+-        if (wide) R4D_I8K_KW(256u); else R4D_I8K_KW(128u);
++        if (fold_in_order && !wide) R4D_I8K_NT(1u, 128u);
++        else if (wide) R4D_I8K_KW(256u);
++        else R4D_I8K_KW(128u);
+ #undef R4D_I8K_KW
+ #undef R4D_I8K_NT
+ #undef R4D_I8K
+diff --git a/libr4d/r4d_gemm_iqr.hip b/libr4d/r4d_gemm_iqr.hip
+--- a/libr4d/r4d_gemm_iqr.hip
++++ b/libr4d/r4d_gemm_iqr.hip
+@@ -1,3 +1,4 @@
++#include <rad_qwen4_cache_math.h>
+ // gemm_nt_q over the IQR weights (r4d_iqr.h), decoded from their codes where they are read; VRAM
+ // holds a B-bit weight in B bits. Two rows, as the int8 family's (r4d_gemm_i8a8.hip):
+ //
+@@ -29,6 +30,7 @@
+ 
+ #include <algorithm>
+ #include <cstdio>
++#include <cstdlib>
+ 
+ /* The i8a8 narrow tile's grid and split rules and its finisher counters (r4d_gemm_i8a8.hip): a
+  * split here sums each output as the int8 tile's does. */
+@@ -358,7 +360,7 @@
+     if (CH::on) r4d_chain_wait_vec();
+     using D = Dec<F>;
+     static_assert(!GATED || NT == 1u, "the gated form serves one token tile");
+-    constexpr bool BIAS = F::SC == kRowF32;
++    constexpr bool BIAS = F::SC == kRowF32 && KW != 1u;
+     constexpr uint32_t NW = (GATED ? 2u : 1u) * KW;
+     __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
+     /* the waves' transpose tiles, then their partials (8 x 32 floats a wave): one token tile's
+@@ -381,11 +383,12 @@
+     const uint32_t half = GATED ? wave0 / KW : 0u, wave = GATED ? wave0 % KW : wave0;
+     const uint32_t rt = blockIdx.x + half * (N / 32u), row0 = rt * 16u;
+     /* Token tile j is tokens 16 j .. 16 j + 15; a column past M reads token M - 1. */
++    const uint32_t tile_begin = blockIdx.y * NT * 16u;
+     uint32_t tok[NT];
+     const int8_t* xrow[NT];
+ #pragma unroll
+     for (uint32_t j = 0; j < NT; ++j) {
+-        tok[j] = min(j * 16u + frag_c(lane), M - 1u);
++        tok[j] = min(tile_begin + j * 16u + frag_c(lane), M - 1u);
+         xrow[j] = X + (size_t)tok[j] * x_ld + frag_k0(lane);
+     }
+ 
+@@ -513,7 +516,7 @@
+         for (uint32_t t = 0; t < 8; ++t) rs[t] = row_scale<F>(c, r0 + t);
+ #pragma unroll
+         for (uint32_t j = 0; j < NT; ++j) {
+-            const uint32_t col = j * 16u + frag_c(lane);
++            const uint32_t col = tile_begin + j * 16u + frag_c(lane);
+             float v[8];
+ #pragma unroll
+             for (uint32_t t = 0; t < 8; ++t) {
+@@ -527,6 +530,73 @@
+                     make_uint4(bf16x2_rne(v[0], v[1]), bf16x2_rne(v[2], v[3]),
+                                bf16x2_rne(v[4], v[5]), bf16x2_rne(v[6], v[7]));
+         }
++    }
++    if (CH::on) r4d_chain_done();
++}
++
++// Each wave decodes two of the sixteen 128-element K groups for this 16-column
++// weight tile. Keep each integer dot separate until one thread per output can
++// apply all sixteen scaled FMAs in the same order as the one-wave m16 kernel.
++template <class CH>
++__global__ __launch_bounds__(8 * kWave)
++void q4_iqr_ordered_kgroup(Ctx c, const int8_t* __restrict__ x, const float* __restrict__ xs,
++                           uint16_t* __restrict__ y, uint32_t rows, uint32_t x_ld, uint32_t xs_ld) {
++    if (CH::on) r4d_chain_wait_vec();
++    using F = FormT<kTrellisMad, 5, 0, 16, 0, kRowF32>;
++    using D = Dec<F>;
++    constexpr uint32_t waves = 8;
++    constexpr uint32_t groups = 16;
++    constexpr uint32_t verify_rows = 8;
++    __shared__ __attribute__((aligned(16))) uint8_t transpose[waves][kTrBytes];
++    __shared__ float group_dot[groups][verify_rows][16];
++    __shared__ float scales[groups][verify_rows];
++
++    const uint32_t tid = threadIdx.x, lane = tid & 31u, wave = tid / 32u;
++    const uint32_t weight_tile = blockIdx.x, first_feature = weight_tile * 16u;
++    const uint32_t token = frag_c(lane);
++    const uint32_t input_row = min(token, rows - 1u);
++#pragma unroll
++    for (uint32_t kb = wave; kb < groups; kb += waves) {
++        const auto packed = D::fetch(c, weight_tile, kb, lane, true);
++        const int8_t* activation = x + (size_t)input_row * x_ld + kb * 128 + frag_k0(lane);
++        i2v xfrag[8];
++#pragma unroll
++        for (uint32_t ks = 0; ks < 8; ++ks) {
++            const uint2 codes = *(const uint2*)(activation + ks * 16u);
++            xfrag[ks][0] = codes.x;
++            xfrag[ks][1] = codes.y;
++        }
++        uint32_t decoded[16];
++        D::rows(packed, c, 1.0f, decoded);
++        Stage8 weight_fragment[2];
++        frag(decoded, transpose[wave], lane, weight_fragment);
++        f8v raw = rb_first<0>();
++#pragma unroll
++        for (uint32_t ks = 0; ks < 8; ++ks) {
++            raw = mma_i8(frag_of(weight_fragment[ks / 4u], ks % 4u), xfrag[ks], raw);
++        }
++        if (token < verify_rows) {
++            // Both lane halves hold the same input row. One half writes its scale.
++            if (lane < 16) {
++                scales[kb][token] = fold_f32<F>(c, first_feature, kb) * xs[(size_t)input_row * xs_ld + kb];
++            }
++#pragma unroll
++            for (uint32_t v = 0; v < 8; ++v) {
++                group_dot[kb][token][acc_row(lane, v)] = acc_i32(raw[v]);
++            }
++        }
++    }
++    __syncthreads();
++
++    for (uint32_t idx = tid; idx < rows * 16u; idx += waves * 32u) {
++        const uint32_t row = idx / 16u, feature = idx % 16u;
++        float sum = 0.0f;
++#pragma unroll
++        for (uint32_t kb = 0; kb < groups; ++kb) {
++            sum = __builtin_fmaf(group_dot[kb][row][feature], scales[kb][row], sum);
++        }
++        const float value = row_scale<F>(c, first_feature + feature) * sum;
++        y[(size_t)row * c.N + first_feature + feature] = (uint16_t)bf16x2_rne(value, 0.0f);
+     }
+     if (CH::on) r4d_chain_done();
+ }
+@@ -1000,12 +1070,14 @@
+ /* The 16-token tile, plain into `g.y` or gated as gemv_launch; plain, a tiles_form serves up to 64
+  * tokens with it, a block multiplying its decoded weight tile against each token tile in turn. */
+ template <class F>
+-int m16_launch(const Operands& g, RadStream stream, const GatedOut* go = nullptr) {
++int m16_launch(const Operands& g, RadStream stream, const GatedOut* go = nullptr, bool cold_order = false) {
+     const uint32_t N = (uint32_t)g.N, M = (uint32_t)g.M;
+     const Ctx c = ctx_of(g);
+     const GatedOut gz = go ? *go : GatedOut{};
+     uint16_t* const y = go ? nullptr : (uint16_t*)g.y->data;
+-    const uint32_t nt = (M + 15u) / 16u;
++    const uint32_t tiles = (M + 15u) / 16u;
++    const uint32_t nt = cold_order && !go ? 1u : tiles;
++    const uint32_t grid_y = cold_order && !go ? tiles : 1u;
+     if (nt > (go || !tiles_form<F>() ? 1u : 4u)) return R4D_NO(RAD_E_SHAPE);
+     int rc = RAD_E_SHAPE;
+ #define R4D_IQR_M16_G(kw_, ch_)                                                                  \
+@@ -1013,7 +1085,7 @@
+                   dim3(2u * kw_ * kWave), 0, c, (const int8_t*)g.a->data,                         \
+                   (const float*)g.as->data, y, N, M, (uint32_t)g.a_ld, (uint32_t)g.sa_ld, gz)
+ #define R4D_IQR_M16_P(kw_, nt_, ch_)                                                             \
+-    rc = R4D_EMIT(stream, (iqr_m16_kernel<F, kw_, false, nt_, ch_>), dim3(N / 16u),              \
++    rc = R4D_EMIT(stream, (iqr_m16_kernel<F, kw_, false, nt_, ch_>), dim3(N / 16u, grid_y),              \
+                   dim3(kw_ * kWave), 0, c, (const int8_t*)g.a->data,                              \
+                   (const float*)g.as->data, y, N, M, (uint32_t)g.a_ld, (uint32_t)g.sa_ld, gz)
+ #define R4D_IQR_M16_E(kw_, ch_)                                                                  \
+@@ -1031,7 +1103,17 @@
+          } else {                                                                                \
+              R4D_IQR_M16_E(kw_, R4dUnchained);                                                   \
+          } } while (0)
+-    if (N >= 4096u) R4D_IQR_M16(4u);
++    // The prefill row folds each exact per-128 integer dot in ascending K, then scales the row.
++    if (cold_order) {
++        if (go) {
++            if (g.chain) R4D_IQR_M16_G(1u, r4dchain);
++            else R4D_IQR_M16_G(1u, R4dUnchained);
++        } else {
++            if (g.chain) R4D_IQR_M16_P(1u, 1u, r4dchain);
++            else R4D_IQR_M16_P(1u, 1u, R4dUnchained);
++        }
++    }
++    else if (N >= 4096u) R4D_IQR_M16(4u);
+     else R4D_IQR_M16(8u);
+ #undef R4D_IQR_M16
+ #undef R4D_IQR_M16_E
+@@ -1055,6 +1137,27 @@
+ int m64_launch(const Operands& g, void* scratch, long long scratch_bytes, int split_n,
+                RadStream stream) {
+     const uint32_t N = (uint32_t)g.N, K = (uint32_t)g.K, M = (uint32_t)g.M;
++    if constexpr (F::LRB == 0 && F::KIND == kTrellisMad) {
++        if (rad_qwen4_cache_splits() && r4d_aligned(g.y->data, 16)) {
++            if constexpr (F::B == 5 && F::L == 16 && F::SC == kRowF32) {
++                if (M <= 8 && K == 2048 && (N == 8192 || N == 12288)) {
++                    const Ctx c = ctx_of(g);
++                    int rc;
++#define Q4_ORDERED(CH) R4D_EMIT(stream, (q4_iqr_ordered_kgroup<CH>), dim3(N / 16u), dim3(8u * kWave), 0, \
++                                c, (const int8_t*)g.a->data, (const float*)g.as->data, (uint16_t*)g.y->data, \
++                                M, (uint32_t)g.a_ld, (uint32_t)g.sa_ld)
++                    if (g.chain) {
++                        rc = Q4_ORDERED(r4dchain);
++                    } else {
++                        rc = Q4_ORDERED(R4dUnchained);
++                    }
++#undef Q4_ORDERED
++                    return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
++                }
++            }
++            return m16_launch<F>(g, stream, nullptr, true);
++        }
++    }
+     if (M <= gemv_max<F>()) return gemv_launch<F>(g, stream);
+     if (M <= (tiles_form<F>() ? 64u : 16u) && ((uintptr_t)g.y->data & 15u) == 0u)
+         return m16_launch<F>(g, stream);
+@@ -1240,6 +1343,9 @@
+ template <class F>
+ int gated_launch(const Operands& g, const GatedOut& go, RadStream stream) {
+     if constexpr (in_part<F>()) {
++        if constexpr (F::LRB == 0 && F::KIND == kTrellisMad) {
++            if (rad_qwen4_cache_splits()) return m16_launch<F>(g, stream, &go, true);
++        }
+         if (g.M <= gemv_max<F>()) return gemv_launch<F>(g, stream, &go);
+         return m16_launch<F>(g, stream, &go);
+     } else {
+@@ -1249,7 +1355,9 @@
+ 
+ template <class F>
+ int tiled_part(const Operands& g, void* scratch, long long scratch_bytes, RadStream s) {
+-    if constexpr (in_part<F>()) return tiled_launch<F>(g, scratch, scratch_bytes, s);
++    if constexpr (in_part<F>()) {
++        return tiled_launch<F>(g, scratch, scratch_bytes, s);
++    }
+     else return R4D_NO(RAD_E_UNSUPPORTED);
+ }
+ 
+diff --git a/libr4d/r4d_hc_bf16.hip b/libr4d/r4d_hc_bf16.hip
+--- a/libr4d/r4d_hc_bf16.hip
++++ b/libr4d/r4d_hc_bf16.hip
+@@ -1,3 +1,5 @@
++#include <rad_qwen4_cache_math.h>
++#include <cstdlib>
+ // r4d_hc_bf16.hip -- the gated residual (hyper-connections): hc_enter, hc_read,
+ // hc_write and hc_project.
+ //
+@@ -439,6 +441,27 @@
+     }
+ }
+ 
++/* Each thread updates two adjacent channels in all four residual streams. The
++ * packed bf16 helpers use the same f32 multiply-add and bf16 rounding as hc_write_kernel. */
++__global__ __launch_bounds__(kThreads)
++void hc_write_q4_kernel(const uint32_t* __restrict__ y, const uint2* __restrict__ injection,
++                        uint32_t* __restrict__ hidden) {
++    constexpr uint32_t row_pairs = 2048 / 2;
++    const size_t row = blockIdx.y;
++    const size_t pair = blockIdx.x * kThreads + threadIdx.x;
++    const uint32_t output = y[row * row_pairs + pair];
++    const uint2 weights = injection[row];
++    const float gains[] = {bf16w_lo(weights.x), bf16w_hi(weights.x),
++                           bf16w_lo(weights.y), bf16w_hi(weights.y)};
++#pragma unroll
++    for (uint32_t stream = 0; stream < 4; ++stream) {
++        uint32_t* dest = hidden + (row * 4 + stream) * row_pairs + pair;
++        const uint32_t previous = *dest;
++        *dest = f2bf2(bf16w_lo(previous) + gains[stream] * bf16w_lo(output),
++                      bf16w_hi(previous) + gains[stream] * bf16w_hi(output));
++    }
++}
++
+ /* ============================================================== hc_project
+  *
+  * The control vector (core/cvec.h): h[s] -= scale * (h[s] . v) * v for each of the hc streams of a
+@@ -3261,7 +3284,7 @@
+  * waiters never wait on a block that is not resident. Same bodies, same bytes. */
+ template <int RT, int NT, bool F8, class CH>
+ __global__ __launch_bounds__(kThreads)
+-void hc_norm_down_tiled_kernel(const unsigned short* __restrict__ h, const float* __restrict__ w,
++void hc_norm_down_tiled_kernel(unsigned short* __restrict__ h, const float* __restrict__ w,
+                                const void* __restrict__ downv, long dld, float* scale,
+                                const unsigned short* __restrict__ injw,
+                                unsigned short* __restrict__ dout, unsigned short* __restrict__ inj,
+@@ -3269,7 +3292,20 @@
+                                long rows, long n, int hc, long lr, long ncol, long hrow, long irow,
+                                long kc, float wadd, unsigned int* __restrict__ ctr,
+                                unsigned int* __restrict__ sync, float eps,
+-                               unsigned nn, unsigned gdx, unsigned gdy, unsigned gdz) {
++                               unsigned nn, unsigned gdx, unsigned gdy, unsigned gdz,
++                               const unsigned short* prev_x, const unsigned short* prev_inj,
++                               long prev_xrow, long prev_irow) {
++    if constexpr (RT == 16) {
++        n = 2048;
++        hc = 4;
++        lr = 256;
++        ncol = 260;
++        kc = 1024;
++        dld = r4d_hc8::row_bytes(8192, 128);
++        gdx = (260 + NT - 1) / NT;
++        gdy = 1;
++        gdz = 8;
++    }
+     if (CH::on) r4d_chain_wait_vec();
+     __shared__ unsigned s_ticket;
+     if (threadIdx.x == 0)
+@@ -3277,8 +3313,22 @@
+     __syncthreads();
+     const unsigned tk = s_ticket;
+     if (tk < nn) {
+-        hc_norm_scale_body(h, scale, rows, n, hrow, eps, (long)(tk / (unsigned)hc),
+-                           (long)(tk % (unsigned)hc));
++        const long row = tk / (unsigned)hc;
++        const long stream = tk % (unsigned)hc;
++        if constexpr (RT == 16) {
++            if (prev_x) {
++                const float g = bf2f(prev_inj[row * prev_irow + stream]);
++                auto* hp = h + row * hrow + stream * n;
++                const auto* xp = prev_x + row * prev_xrow;
++#pragma unroll
++                for (int i = 0; i < 2048; i += kThreads) {
++                    const int j = i + threadIdx.x;
++                    hp[j] = f2bf(bf2f(hp[j]) + g * bf2f(xp[j]));
++                }
++                // The same threads consume their own updated channels in the norm.
++            }
++        }
++        hc_norm_scale_body(h, scale, rows, n, hrow, eps, row, stream);
+         __threadfence();
+         __syncthreads();
+         if (threadIdx.x == 0)
+@@ -3640,9 +3690,12 @@
+     const long i0  = (long)blockIdx.x * ipb;
+     if (r0 >= rows) return;
+ 
+-    /* The column map, once: tile column t is sub-stream t % hc of channel i0 + t / hc. */
+-    if (tid < NT) s_j[tid] = (long)(tid % hc) * n + i0 + tid / hc;
+-    __syncthreads();
++    /* The column map is implicit in the fixed tile's WMMA fragment. */
++    constexpr bool direct = RT == 16 && NT == 128 && F8 && I8;
++    if constexpr (!direct) {
++        if (tid < NT) s_j[tid] = (long)(tid % hc) * n + i0 + tid / hc;
++        __syncthreads();
++    }
+ 
+     v8f acc[AM][AN];
+ #pragma unroll
+@@ -3741,7 +3794,26 @@
+         }
+     }
+ 
+-    if (!pipe)
++    if constexpr (direct) {
++        // Each wave owns one low-rank WMMA tile. Load its two K runs
++        // into registers directly. The 16 accumulations keep the tiled order.
++        const int t = wave * 16 + (lane & 15);
++        const int j = (t & 3) * 2048 + (int)i0 + (t >> 2);
++        const auto* wp = (const unsigned char*)upv + j * r4d_hc8::row_bytes(256, 64);
++        const auto* sc = (const float*)(wp + 256);
++        const int arow = (lane & 15) < rows ? (lane & 15) : (int)rows - 1;
++        const auto* arowp = dbuf + arow * 256 + 4 * (lane >> 4);
++        v8f sums = {};
++#pragma unroll
++        for (int k = 0; k < 256; k += 16) {
++            const uint4 codes = *(const uint4*)(wp + k);
++            const uint2 pair = (lane & 16) ? make_uint2(codes.y, codes.w) : make_uint2(codes.x, codes.z);
++            const uint4 weights = e4m3x8_bf16v(pair, sc[k / 64]);
++            sums = ::mma(fragP(arowp + k), __builtin_bit_cast(v8bf, weights), sums);
++        }
++        acc[0][0] = sums;
++    }
++    if (!pipe && !direct)
+     for (long k0 = 0; k0 < lr; k0 += kTKT) {
+         __syncthreads();
+         for (int idx = tid; idx < RT * (kTKT / 8); idx += kThreads) {
+@@ -3897,6 +3969,12 @@
+ template <int RT, int NT, bool F8, bool I8, class CH>
+ __global__ __launch_bounds__(kThreads)
+ void hc_up_mix_tiled_kernel(HC_UMT_PARAMS) {
++    if constexpr (RT == 16) {
++        n = 2048;
++        hc = 4;
++        lr = 256;
++        uld = r4d_hc8::row_bytes(256, 64);
++    }
+     if (CH::on) r4d_chain_wait_vec();
+     hc_up_mix_tiled_body<RT, NT, F8, I8>(upv, uld, dbuf, h, w, scalein, x, q, qs, rq, rqs, ctr,
+                                          rows, n, hc, lr, hrow, xrow, qrow, srow, rqrow, rsrow,
+@@ -4352,7 +4430,10 @@
+     } while (0)
+ #define HC_UM_MID2(F8_, I8_)                                                                     \
+     do { if (nt == kMidNT) HC_UM_MID(kMidNT, F8_, I8_); else HC_UM_MID(kTNT, F8_, I8_); } while (0)
+-    if (rt == 48) {
++    if (rt == 16) {
++        if (chain) HC_UM_K((hc_up_mix_tiled_kernel<16, 128, true, true, r4dchain>));
++        else HC_UM_K((hc_up_mix_tiled_kernel<16, 128, true, true, R4dUnchained>));
++    } else if (rt == 48) {
+         if (f8) { if (i8) HC_UM_MID2(true, true);  else HC_UM_MID2(true, false); }
+         else    { if (i8) HC_UM_MID2(false, true); else HC_UM_MID2(false, false); }
+     }
+@@ -4451,6 +4532,7 @@
+  *   `udec`, mix_up decoded to plain [HN][lr] bf16 (E4M3 only; a bf16 mix_up is read in place).
+  *
+  * Every decoded element is f2bf(code * scale) as in the wide form's staging. */
++template <bool Fixed>
+ __global__ __launch_bounds__(kThreads)
+ void hc_pf2_prep_kernel(const unsigned short* __restrict__ h, float* __restrict__ scaleout,
+                         long rows, long n, int hc, long hrow, float eps, long nnb,
+@@ -4459,6 +4541,17 @@
+                         const unsigned char* __restrict__ up8, long uld,
+                         uint4* __restrict__ plane, unsigned short* __restrict__ udec,
+                         long lr, long ncol, long ntt) {
++    if constexpr (Fixed) {
++        n = 2048;
++        hc = 4;
++        hrow = 8192;
++        dld = r4d_hc8::row_bytes(8192, 128);
++        f8 = true;
++        uld = r4d_hc8::row_bytes(256, 64);
++        lr = 256;
++        ncol = 260;
++        ntt = 17;
++    }
+     __shared__ float s_t[kWaves][kThreads];
+     const int  tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
+     const long HN = (long)hc * n;
+@@ -4551,6 +4644,7 @@
+  *
+  * Each accumulator sees its chunk's K steps in ascending order from zero with the wide form's
+  * fragments, so partials (or the one-chunk epilogue) match. */
++template <bool Fixed>
+ __global__ __launch_bounds__(kThreads)
+ void hc_down_pf2_kernel(const unsigned short* __restrict__ h, const float* __restrict__ w,
+                         const uint4* __restrict__ plane, const float* __restrict__ scalein,
+@@ -4558,7 +4652,17 @@
+                         float* __restrict__ part,
+                         long rows, long n, int hc, long lr, long ncol, long ntt, long hrow,
+                         long irow, long kc, float wadd) {
+-    constexpr int RT = kPf2RT, MT = RT / 16, NW = kPf2NW;
++    if constexpr (Fixed) {
++        n = 2048;
++        hc = 4;
++        lr = 256;
++        ncol = 260;
++        ntt = 17;
++        hrow = 8192;
++        irow = 4;
++        kc = 1024;
++    }
++    constexpr int RT = Fixed ? 32 : kPf2RT, MT = RT / 16, NW = kPf2NW;
+     constexpr int kKV = kTKT / 8;                    /* 16-byte vectors a staged row */
+     constexpr int kRS = kThreads / kKV;              /* rows between a thread's A rows */
+     constexpr int kAV = RT / kRS;
+@@ -4718,7 +4822,7 @@
+     return (__float_as_uint(r) - 0x7fffu) & 0xffffu;
+ }
+ 
+-template <int HC>
++template <int HC, bool Fixed>
+ __global__ __launch_bounds__(kThreads)
+ void hc_up_mix_pf3_kernel(const unsigned short* __restrict__ up,
+                           const unsigned short* __restrict__ dbuf,
+@@ -4726,6 +4830,12 @@
+                           const float* __restrict__ scalein,
+                           unsigned short* __restrict__ x,
+                           long rows, long n, long lr, long hrow, long xrow, float wadd) {
++    if constexpr (Fixed) {
++        n = 2048;
++        lr = 256;
++        hrow = 8192;
++        xrow = 2048;
++    }
+     constexpr int RT = kPf2UpRT, CH = kWideCH, NT = HC * CH;
+     constexpr int MW = RT / 16 / kWaves;                        /* m-tiles a wave */
+     constexpr int KT = kPf3KT, AP = kPf3AP;
+@@ -5422,7 +5532,11 @@
+  * sequences at depth 3) with six workgroups on 64 CUs, a ~25% throughput cliff. As a function of
+  * the whole grid, the split turns itself off once the grid is wide enough (about 2800 rows at this
+  * model's ncol). */
++static bool q4_fixed_hc(long long lr, long long HN) {
++    return rad_qwen4_cache_splits() && lr == 256 && HN == 8192;
++}
+ static inline long hc_down_kchunk(long long lr, long long HN, long long nrt) {
++    if (q4_fixed_hc(lr, HN)) return 1024;
+     const long long nb     = ((lr + kTNT - 1) / kTNT) * (nrt > 0 ? nrt : 1);
+     const long long chunks = (HN + kTKT - 1) / kTKT;
+     long long want = (kTKSPLIT_WANT + nb - 1) / nb;
+@@ -5521,14 +5635,15 @@
+ }
+ 
+ /* hc_norm_down_tiled_kernel: `sync` its three ticket counters (hc_mix_ctr's, past the finishers'). */
+-static inline void hc_norm_down_tiled_launch(int rt, bool f8, const unsigned short* h,
++static inline void hc_norm_down_tiled_launch(int rt, bool f8, unsigned short* h,
+                                              const float* w, const void* down, long dld,
+                                              float* scale, const unsigned short* injw,
+                                              unsigned short* dbuf, unsigned short* inj,
+                                              float* part, long rows, long n, int hc, long lr,
+                                              long ncol, long hrow, long irow, long kc, float wadd,
+                                              float eps, RadStream s, unsigned int* ctr,
+-                                             unsigned int* sync, bool chain, int nt = kTNT) {
++                                             unsigned int* sync, bool chain, int nt, const unsigned short* prev_x,
++                                             const unsigned short* prev_inj, long prev_xrow, long prev_irow) {
+     const long HN = (long)hc * n;
+     const unsigned gdx = (unsigned)((ncol + nt - 1) / nt), gdy = (unsigned)((rows + rt - 1) / rt);
+     const unsigned gdz = (unsigned)((HN + kc - 1) / kc), nn = (unsigned)hc * (unsigned)rows;
+@@ -5538,10 +5653,14 @@
+                        dim3(nn + gdx * gdy * gdz),                                               \
+                        dim3(kThreads), 0, (hipStream_t)s, h, w, down, dld, scale, injw, dbuf,   \
+                        inj, part, rows, n, hc, lr, ncol, hrow, irow, kc, wadd, ctr, sync, eps,  \
+-                       nn, gdx, gdy, gdz)
++                       nn, gdx, gdy, gdz, prev_x, prev_inj, prev_xrow, prev_irow)
+ #define HC_ND_CASE(RT_, F8_)                                                                     \
+     do { if (chain) HC_ND_E(RT_, F8_, r4dchain); else HC_ND_E(RT_, F8_, R4dUnchained); } while (0)
+     switch (rt) {
++        case 16:
++            if (chain) HC_ND_EN(16, 32, true, r4dchain);
++            else HC_ND_EN(16, 32, true, R4dUnchained);
++            break;
+         case 32:  if (f8) HC_ND_CASE(32, true);  else HC_ND_CASE(32, false);  break;
+         case 48:
+             if (nt == kMidNT) {
+@@ -5606,6 +5725,7 @@
+ /* The PF2 form: prologue, down product, reduce, up product and mix, codes. `wsp` is the plane
+  * space (the `u` buffer); the caller has checked it holds pf2_plane_bytes() and that hc is 4.
+  * Returns a RAD code. */
++template <bool Fixed>
+ static int hc_pf2_launch(bool f8, bool i8, const unsigned short* h, const float* w,
+                          const void* down, long dld, const void* up, long uld,
+                          const unsigned short* injw, unsigned short* dbuf, float* scale,
+@@ -5624,14 +5744,15 @@
+     const long work = ntt * (HN / 16) * kWave + (udec ? HN * (lr / 8) : 0);
+     long ndec = (work + kThreads - 1) / kThreads;
+     if (ndec > 512) ndec = 512;
+-    hipLaunchKernelGGL(hc_pf2_prep_kernel, dim3((unsigned)(nnb + ndec)), dim3(kThreads), 0,
++    hipLaunchKernelGGL((hc_pf2_prep_kernel<Fixed>), dim3((unsigned)(nnb + ndec)), dim3(kThreads), 0,
+                        (hipStream_t)s, h, scale, rows, n, hc, hrow, eps, nnb, down, dld, f8, injw,
+                        (const unsigned char*)up, uld, plane, udec, lr, ncol, ntt);
+     if (hipGetLastError() != hipSuccess) return RAD_E_DEVICE;
+ 
+     float* const kpart = ks > 1 ? part : nullptr;
+-    hipLaunchKernelGGL(hc_down_pf2_kernel,
+-                       dim3((unsigned)((rows + kPf2RT - 1) / kPf2RT), (unsigned)ks),
++    constexpr int down_rt = Fixed ? 32 : kPf2RT;
++    hipLaunchKernelGGL((hc_down_pf2_kernel<Fixed>),
++                       dim3((unsigned)((rows + down_rt - 1) / down_rt), (unsigned)ks),
+                        dim3(kThreads), 0, (hipStream_t)s, h, w, (const uint4*)plane,
+                        (const float*)scale, dbuf, inj, kpart, rows, n, hc, lr, ncol, ntt, hrow,
+                        irow, kc, wadd);
+@@ -5651,7 +5772,7 @@
+      * kernel it replaces. Through r4d_emit, so r4d_record_dispatches sees which ran. */
+     const dim3 gu((unsigned)(n / kWideCH), (unsigned)((rows + kPf2UpRT - 1) / kPf2UpRT));
+     if (pf3)
+-        (void)R4D_EMIT(s, (hc_up_mix_pf3_kernel<4>), gu, dim3(kThreads), 0, ubf,
++        (void)R4D_EMIT(s, (hc_up_mix_pf3_kernel<4, Fixed>), gu, dim3(kThreads), 0, ubf,
+                        (const unsigned short*)dbuf, h, w, (const float*)scale, x, rows, n, lr, hrow,
+                        xrow, wadd);
+     else
+@@ -5724,6 +5845,13 @@
+     const long long irow = r4d_rows_pitch(inj, hc, &irows);
+     if (yrow < 0 || irow < 0 || yrows < rows || irows < rows) return R4D_NO(RAD_E_STRIDE);
+ 
++    if (rad_qwen4_cache_splits() && n == 2048 && hc == 4 && yrow == 2048 &&
++        hrow == 8192 && irow == 4 && r4d_aligned(y->data, 4) &&
++        r4d_aligned(inj->data, 8) && r4d_aligned(h->data, 4)) {
++        return R4D_EMIT(stream, hc_write_q4_kernel, dim3(2048 / (2 * kThreads), (unsigned)rows),
++                        dim3(kThreads), 0, (const uint32_t*)y->data,
++                        (const uint2*)inj->data, (uint32_t*)h->data);
++    }
+     const unsigned blocks = (unsigned)((n + kThreads - 1) / kThreads);
+     return R4D_EMIT(stream, hc_write_kernel, dim3(blocks, (unsigned)rows), dim3(kThreads), 0,
+                     (const unsigned short*)y->data,
+@@ -6081,7 +6209,8 @@
+         const char* e = std::getenv("RADIANCE_HC_G");
+         return !(e && e[0] == '0' && !e[1]);
+     }();
+-    const bool fuses  = f8 && hc == 4 && (n == 10LL * kThreads || (hcg_on && n == 8LL * kThreads));
++    const bool fixed_hc = q4_fixed_hc(lr, HN);
++    const bool fuses  = !fixed_hc && f8 && hc == 4 && (n == 10LL * kThreads || (hcg_on && n == 8LL * kThreads));
+     /* Decode forms G (one to eight rows) and S (9..16) at n=2560 or n=2048 with the inject gains:
+      * kernel A' as (tile, stream) blocks, its partials after `fixed` and its tile counters behind the
+      * fused form's, then kernel B3. They take these rows from the fused grid and the tiled read. */
+@@ -6109,10 +6238,18 @@
+     /* Kernel B3 for forms G and S at lr 320 or 256, a single row group; else the up-mix. */
+     const bool hcw = hcg && (lr == 320 || lr == 256) && rows <= 16 && (rows <= 8 || hcs) && (n % 128) == 0
+                      && (hrow % 2) == 0 && (xrow % 2) == 0;
+-    const bool tiled  = can_tile && !hcg && rows >= (fuses ? kFusedMaxRows + 1 : kDecMinRows);
++    const bool tiled  = can_tile && !hcg && (fixed_hc || rows >= (fuses ? kFusedMaxRows + 1 : kDecMinRows));
+     /* hc_write_read: the write rides kernel A's E4M3 form (hc_read_fused_kernel<..., WR=true> at
+      * n=2048 or hc_read_aw_kernel); any other form runs hc_write_kernel in front (unfused pair). */
++    // Preserve the eight 1024-element partials and the original WMMA accumulation order.
++    // At verify widths, nine 16x32 down tiles cover the folded projection and eight
++    // waves per 16x128 up tile each compute one 16-column WMMA fragment.
++    const bool narrow_q4 = tiled && fixed_hc && f8 && i8 && n == 2048 && hc == 4 &&
++                           lr == 256 && rows <= 8 && injw && inj &&
++                           g_hc_decode_form == 0 && g_hc_prefill_form == 0;
++    unsigned int* const narrow_ctr = narrow_q4 ? hc_mix_ctr(s) : nullptr;
+     bool aw = false;
++    bool write_in_norm = false;
+     long long iprow = 0;
+     if (injp) {
+         R4D_DT(injp, RAD_BF16);
+@@ -6129,7 +6266,8 @@
+              && ipb_ > 0 && (kUpTB % ipb_) == 0 && (n % ipb_) == 0
+              && ((rows + rg_ - 1) / rg_) * (n / kUpTB) <= (long long)kMaxMixCtr
+              && (!q || hc_mix_ctr(s) != nullptr) && ubytes >= rows * HN * 2;
+-        if (!aw) {
++        write_in_norm = narrow_ctr && x->data != h->data && injp->data != h->data;
++        if (!aw && !write_in_norm) {
+             const unsigned wb = (unsigned)((n + kThreads - 1) / kThreads);
+             emit_rc = R4D_EMIT(s, hc_write_kernel, dim3(wb, (unsigned)rows), dim3(kThreads), 0,
+                                (const unsigned short*)x->data, (const unsigned short*)injp->data,
+@@ -6164,7 +6302,15 @@
+         if (pf2) {
+             if (!pf2_shape) return R4D_NO(RAD_E_SHAPE);
+             if (ubytes < pf2_plane_bytes(HN, lr, ntt, f8)) return R4D_NO(RAD_E_SCRATCH);
+-            const int prc = hc_pf2_launch(
++            // With the packed Qwen4 weights, two row tiles per wave keep the down
++            // product's accumulator set smaller. The eight ordered K chunks are identical.
++            const bool fixed_pf = fixed_hc && g_hc_prefill_form == 0 && f8 && i8 &&
++                                  n == 2048 && hc == 4 && lr == 256 && fold && kc == 1024 &&
++                                  hrow == 8192 && xrow == 2048 && irow == 4 &&
++                                  dld == r4d_hc8::row_bytes(8192, 128) &&
++                                  uld == r4d_hc8::row_bytes(256, 64);
++            const auto launch_pf = fixed_pf ? hc_pf2_launch<true> : hc_pf2_launch<false>;
++            const int prc = launch_pf(
+                 f8, i8, (const unsigned short*)h->data, (const float*)w->data, down->data,
+                 (long)dld, up->data, (long)uld, fold ? (const unsigned short*)injw->data : nullptr,
+                 dbuf, scale, (unsigned char*)ubuf, part, (unsigned short*)x->data,
+@@ -6188,9 +6334,10 @@
+          * (r4d_hc_read_pin_decode(3) keeps kTNT there). Only the grids change with it: the K split
+          * stays hc_down_kchunk's, counted at kTNT. */
+         const int tnt = (rt == 48 && g_hc_decode_form != 3) ? kMidNT : kTNT;
+-        unsigned int* dctr = nullptr;
+-        if (rows <= kNdFuseRows && ks > 1 && !wdown && (rt == 32 || rt == 48 || rt == 64) &&
+-            ((ncol + tnt - 1) / tnt) * nrt <= (long)kMaxMixCtr)
++        const int down_nt = narrow_q4 ? 32 : tnt;
++        unsigned int* dctr = narrow_ctr;
++        if (!narrow_q4 && rows <= kNdFuseRows && ks > 1 && !wdown &&
++            (rt == 32 || rt == 48 || rt == 64) && ((ncol + tnt - 1) / tnt) * nrt <= (long)kMaxMixCtr)
+             dctr = hc_mix_ctr(s);
+         const bool ndfuse = dctr != nullptr;
+ 
+@@ -6203,12 +6350,15 @@
+         if (hipGetLastError() != hipSuccess) return R4D_NO(RAD_E_DEVICE);
+ 
+         if (ndfuse)
+-            hc_norm_down_tiled_launch(rt, f8, (const unsigned short*)h->data,
++            hc_norm_down_tiled_launch(narrow_q4 ? 16 : rt, f8, (unsigned short*)h->data,
+                                       (const float*)w->data, down->data, (long)dld, scale,
+                                       fold ? (const unsigned short*)injw->data : nullptr,
+                                       dbuf, fold ? (unsigned short*)inj->data : nullptr, part,
+                                       (long)rows, (long)n, (int)hc, (long)lr, ncol, (long)hrow,
+-                                      (long)irow, kc, wadd, eps, s, dctr, dctr + kMaxMixCtr, chain, tnt);
++                                      (long)irow, kc, wadd, eps, s, dctr, dctr + kMaxMixCtr, chain, down_nt,
++                                      write_in_norm ? (const unsigned short*)x->data : nullptr,
++                                      write_in_norm ? (const unsigned short*)injp->data : nullptr,
++                                      xrow, iprow);
+         else if (wdown)
+             hc_down_wide_launch(f8, (const unsigned short*)h->data, (const float*)w->data,
+                                 down->data, (long)dld, scale,
+@@ -6257,7 +6407,7 @@
+                                   (long)rows, (long)n, (long)lr, (long)hrow, (long)xrow,
+                                   (long)qrow, (long)srow, (long)rqrow, (long)rsrow, wadd, s);
+         else if (fused)
+-            hc_up_mix_tiled_launch(rt, f8, i8, up->data, (long)uld, dbuf,
++            hc_up_mix_tiled_launch(narrow_q4 ? 16 : rt, f8, i8, up->data, (long)uld, dbuf,
+                                    (const unsigned short*)h->data, (const float*)w->data, scale,
+                                    (unsigned short*)x->data,
+                                    q ? (unsigned char*)q->data : nullptr,
+@@ -6266,7 +6416,7 @@
+                                    rq ? (float*)rqs->data : nullptr, mctr,
+                                    (long)rows, (long)n, (int)hc, (long)lr, (long)hrow,
+                                    (long)xrow, (long)qrow, (long)srow, (long)rqrow, (long)rsrow,
+-                                   wadd, s, chain, tnt);
++                                   wadd, s, chain, narrow_q4 ? 128 : tnt);
+         else
+             hc_up_tiled_launch(rt, f8, up->data, (long)uld, dbuf, ubuf,
+                                (long)rows, (long)HN, (long)lr, s);
+diff --git a/libr4d/r4d_moe_iqr.hip b/libr4d/r4d_moe_iqr.hip
+--- a/libr4d/r4d_moe_iqr.hip
++++ b/libr4d/r4d_moe_iqr.hip
+@@ -1,3 +1,4 @@
++#include <rad_qwen4_cache_math.h>
+ // moe_gemm_q over routed experts stored as IQR weights (r4d_iqr.h): every expert's codes in VRAM at
+ // their own width, decoded where they are read.
+ //
+@@ -43,6 +44,7 @@
+ #include "r4d_fp8_wmma.h"
+ #include "r4d_iqr.h"
+ #include "r4d_iqr_dec.h"
++#include <cstdlib>
+ #include "r4d_moe_sort.h"
+ 
+ #include <algorithm>
+@@ -366,7 +368,7 @@
+      * token tile j is the run's rows 16 j .. 16 j + 15, and a lane's token in it is its fragment
+      * column's sorted row, the run's last row past the run (those columns are not stored).
+      * gate_up gathers the token's row, down reads the sorted row. */
+-    const bool dot = nrows <= kDotRows;
++    const bool dot = !(mode & 16u) && nrows <= kDotRows;
+     const uint32_t col = frag_c(lane);
+     const int8_t* drow[kDotRows];
+     const float* dsr[kDotRows];
+@@ -837,7 +839,7 @@
+      * WMMA tile. The int8 dots of a 128-K block agree; the float accumulation across blocks, and
+      * the tile's reduction, do not. That step uses the one-token accumulation instead (KW=4,
+      * dot_run a pair of rows at a time). The one-token launch below is unchanged. */
+-    const bool wide_k = g.nkb >= 8u && (g.T < kOneWaveMinRows || (g.N / 16u) % 4u);
++    const bool wide_k = !(g.mode & 16u) && g.nkb >= 8u && (g.T < kOneWaveMinRows || (g.N / 16u) % 4u);
+     const bool two = !wide_k && g.nkb < 8u && g.N % (16u * 8u) == 0u &&
+                      g.T >= kTwoTileMinRows && g.T <= kTwoTileMaxRows;
+     const bool dot_wide = g.dot_wide && !g.map && g.nkb >= 8u && g.T >= kOneWaveMinRows;
+@@ -959,6 +961,8 @@
+     if (M < (a_sorted ? T : (T + top_k - 1) / top_k)) return R4D_NO(RAD_E_SHAPE);
+ 
+     g.nkb = (uint32_t)(K / kBlock);
++    /* Keep the same ordered WMMA reductions in small and large expert runs. */
++    const bool canonical = rad_qwen4_cache_splits() && N % 64 == 0;
+     const bool band = r4d_moe_in_decode_band(T, n_expert);
+     /* a narrow-K projection and the run map's grid take four weight tiles a block */
+     if (((!band || g.nkb < 8u) && (N / 16) % 4) || (N / parts) % 16) return R4D_NO(RAD_E_SHAPE);
+@@ -981,7 +985,7 @@
+     g.inv_ft = parts > 1 ? (uint32_t)(((uint64_t)1 << 32) / (uint64_t)(N / parts / 16) + 1u) : 0u;
+     const uint32_t cshift = ncls == 4 ? 2u : 1u;
+     g.mode = (a_sorted ? 1u : 0u) | cshift << 1 | (a_group == 2 * (long long)kBlock ? 8u : 0u) |
+-             (uint32_t)parts << 8;
++             (canonical ? 16u : 0u) | (uint32_t)parts << 8;
+ 
+     if (band) {
+         g.map = nullptr;
+@@ -990,7 +994,7 @@
+         g.gx = (uint32_t)T;
+         /* The band's one launch has a chained form; the run map's two launches stay plain. */
+         g.chain = r4d_geti_or(a, "chain", 0) != 0;
+-        g.dot_wide = r4d_geti_or(a, "dot_wide", 0) != 0;
++        g.dot_wide = !canonical && r4d_geti_or(a, "dot_wide", 0) != 0;
+     } else {
+         g.dot_wide = false;
+         long long cap = r4d_moe_blockmap_cap(T, n_expert, kRows * kMapTiles);
+diff --git a/libr4d/r4d_plugin.h b/libr4d/r4d_plugin.h
+--- a/libr4d/r4d_plugin.h
++++ b/libr4d/r4d_plugin.h
+@@ -481,6 +481,7 @@
+ /* gdn_conv_update folded into the recurrent update's prologue for the decode shape; q/k/v are
+  * never written (r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip). */
+ int r4d_rad_gdn_conv_recurrent_update(const RadArgs*, RadStream);
++int r4d_rad_gdn_recurrent_prefill(const RadArgs*, RadStream);
+ int r4d_rad_gdn_conv_recurrent_update_had(const RadArgs*, RadStream);
+ /* ...over a tree verify (spec_parent appended): up to 16 rows a sequence, anchor form. */
+ int r4d_rad_gdn_conv_recurrent_update_tree(const RadArgs*, RadStream);
+diff --git a/libr4d/r4d_rows.cpp b/libr4d/r4d_rows.cpp
+--- a/libr4d/r4d_rows.cpp
++++ b/libr4d/r4d_rows.cpp
+@@ -1205,6 +1205,9 @@
+ /* q_len <= 8 is the register window: the fold preloads a sequence's tokens into registers and
+  * indexes them at compile time, as the standalone update does. The entry point checks the conv
+  * cache's depth against the same bound. */
++static const RadConstraint cGdnRecurrentPrefill[] = {
++    C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4), C_GE("M", 1),
++};
+ static const RadConstraint cGdnConvRecurrentUpdate[] = {
+     C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4), C_GE("q_len", 1),
+     C_LE("q_len", 8),
+@@ -4081,6 +4084,12 @@
+     "bf16 q/k/v and out, fp32 a,b; the state cache is f32 or f16 and the operand says which",
+     R4D_PRIO_ONLY, cGdnRecurrentUpdate, r4d_rad_gdn_recurrent_update),
+ 
++ROW_DEV_NOTUNE("gdn_conv_recurrent_prefill_k128", "gdn_conv_recurrent_prefill", "gdn",
++    "sequential prefill using the convolution, delta update and gated norm arithmetic of verify",
++    "head_k/head_v 128, conv width 4, commits one final state per sequence",
++    "bf16 projected inputs, convolution history and output, fp32 recurrent state",
++    R4D_PRIO_ONLY, cGdnRecurrentPrefill, r4d_rad_gdn_recurrent_prefill),
++
+ ROW_DEV_NOTUNE("gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update", "gdn",
+     "gdn decode: the recurrent update with gdn_conv_update folded into its prologue -- each workgroup convolves its key head's q and k and its value head's v into LDS, and the last workgroup of a key head to arrive rewrites that head's conv state",
+     "head_k/head_v 128, conv width 4, a sequence's window at most 8 tokens, the fused row norm",
+diff --git a/libr4d/r4d_selftest.cpp b/libr4d/r4d_selftest.cpp
+--- a/libr4d/r4d_selftest.cpp
++++ b/libr4d/r4d_selftest.cpp
+@@ -6110,6 +6110,91 @@
+     ok(nm, why.empty(), why.empty() ? "" : d);
+ }
+ 
++/* Resolve both GPU rows from the plugin under test. Native verify writes one journal for the
++ * next verify to accept. Its empty terminal pass materializes the actual accepted anchor, even
++ * when the final verify ran seven candidate tokens past the committed endpoint. */
++static void gdn_recurrent_prefill_check(const Plugin& pl) {
++    const char* name = "gdn_conv_recurrent_prefill_k128";
++    if (!sel(name)) return;
++    FIND_ROW_OR_RETURN(prefill, pl, name);
++    FIND_ROW_OR_RETURN(verify, pl, "gdn_conv_recurrent_update_had_k128_v128_bf16");
++    constexpr int H = 4, Hg = 2, K = 128, depth = 10, end = 65, rows = end + 7;
++    constexpr int channels = (2 * Hg + H) * K, head_elements = H * K, pitch = channels + head_elements;
++    auto* x = static_cast<uint16_t*>(dput(fill_rand_bf16(rows * pitch, 31)));
++    auto* ab = static_cast<uint16_t*>(dput(fill_rand_bf16(rows * H * 2, 32)));
++    auto columns = [&](uint16_t* data, int width, int stride) {
++        RadTensor view = T(data, RAD_BF16, {rows, width});
++        view.stride[0] = stride;
++        return view;
++    };
++    void* conv_w = dput(fill_rand_f32(channels * 4, 33, 0.5f));
++    void* alog = dput(fill_rand_f32(H, 34)), *dt = dput(fill_rand_f32(H, 35));
++    void* norm = dput(fill_rand_f32(K, 36));
++    void* ci = dput(std::vector<int>{0}), *si = dput(std::vector<int>{0, 0, 0, 1, 1, 1});
++    void* bounds = dalloc(2 * sizeof(int)), *count = dalloc(sizeof(int));
++    const auto initial_conv = fill_rand_bf16(channels * depth, 37);
++    const auto initial_state = fill_rand_f32(H * K * K, 38, 0.1f);
++    for (bool warm : {false, true}) {
++        void* conv[2] = {dalloc(initial_conv.size() * 2), dput(initial_conv)};
++        void* state[2] = {dalloc(2 * initial_state.size() * 4), dalloc(2 * initial_state.size() * 4)};
++        void* out[2] = {dalloc(rows * head_elements * 2), dalloc(rows * head_elements * 2)};
++        void* codes = dalloc(rows * head_elements), *scales = dalloc(rows * H * 4);
++        dput_into(state[1], initial_state);
++        if (warm) {
++            dput_into(conv[0], initial_conv);
++            dput_into(state[0], initial_state);
++        }
++        auto run = [&](bool exact, int lo, int hi, int accepted) {
++            const int i = exact ? 1 : 0;
++            dput_into(bounds, std::vector<int>{lo, hi});
++            dput_into(count, std::vector<int>{accepted});
++            std::vector<RadTensor> tensors = {
++                columns(x, channels, pitch), T(conv_w, RAD_F32, {channels, 4}), {},
++                T(conv[i], RAD_BF16, {1, channels, depth}), T(ci, RAD_I32, {1}),
++                columns(ab, H, 2 * H), columns(ab + H, H, 2 * H), T(alog, RAD_F32, {H}),
++                T(dt, RAD_F32, {H}), T(state[i], RAD_F32, {2, H, K, K}), T(si, RAD_I32, {1, 6}),
++                T(count, RAD_I32, {1}), T(bounds, RAD_I32, {2}), columns(x + channels, head_elements, pitch),
++                T(norm, RAD_F32, {K}), T(out[i], RAD_BF16, {rows, H, K})};
++            std::vector<RadParam> geom = {
++                PI(exact ? "M" : "q_len", exact ? hi - lo : 8), PI("head_k", K), PI("head_v", K),
++                PI("n_head_v", H), PI("conv_width", 4), PF("scale", 1.0 / std::sqrt((double)K)),
++                PF("eps", 1e-6), PS("act", "sigmoid")};
++            if (!exact) {
++                geom.push_back(PS("state_form", "anchor"));
++                tensors.push_back(T(codes, RAD_I8, {rows, head_elements}));
++                tensors.push_back(T(scales, RAD_F32, {rows, H}));
++            }
++            return launch_sync(exact ? prefill : verify, tensors, geom);
++        };
++        int rc = RAD_OK, previous = 1;
++        for (int lo = 0; lo < end && rc == RAD_OK;) {
++            rc = run(false, lo, lo + 8, previous);
++            previous = std::min(3, end - lo);
++            lo += previous;
++        }
++        if (!rc) rc = run(false, end, end, previous);
++        // Cross the short/overlapped dispatch boundary, then finish a partial tile.
++        if (!rc) rc = run(true, 0, 15, warm ? 1 : 0);
++        if (!rc) rc = run(true, 15, 31, 1);
++        if (!rc) rc = run(true, 31, 64, 1);
++        if (!rc) rc = run(true, 64, end, 1);
++        if (rc) { ok(name, false, fmt("launch rc=%d", rc)); return; }
++        const auto live = dget<uint16_t>(conv[0], initial_conv.size());
++        const auto saved = dget<uint16_t>(conv[1], initial_conv.size());
++        bool history_equal = true;
++        for (int ch = 0; ch < channels; ++ch)
++            for (int j = 0; j < 3; ++j)
++                history_equal &= live[ch * depth + previous - 1 + j] == saved[ch * depth + j];
++        const size_t output_count = end * head_elements;
++        const bool bytes_equal =
++            history_equal && dget<uint32_t>(state[0], initial_state.size()) ==
++                                 dget<uint32_t>(state[1], initial_state.size()) &&
++            dget<uint16_t>(out[0], output_count) == dget<uint16_t>(out[1], output_count);
++        ok(warm ? "sequential prefill equals partially accepted verify from a warm slot"
++                : "sequential prefill equals partially accepted verify from a cold slot", bytes_equal);
++    }
++}
++
+ static void gdn_conv_fold(const Plugin& pl) {
+     const char* row = "gdn_conv_recurrent_update_k128_v128_bf16";
+     const char* nmp = "gdn_conv_recurrent_update is byte-identical to the pair, per_candidate";
+@@ -37473,6 +37558,7 @@
+         }
+         gdn_recurrent_anchor(pl);
+         gdn_conv_fold(pl);
++        gdn_recurrent_prefill_check(pl);
+         gdn_tree_fold(pl);
+         if (g_case && sel("gdn_tree_perf")) gdn_tree_perf(pl);
+         gdn_conv_f32_weight(pl);
+diff --git a/libr4d/r4d_moe.hip b/libr4d/r4d_moe.hip
+--- a/libr4d/r4d_moe.hip
++++ b/libr4d/r4d_moe.hip
+@@ -38,6 +38,8 @@
+ // atomic cursor would make `sorted_tok`, and every row of the GEMM output, depend on scheduling,
+ // breaking the byte-level reproducibility of spec §17.
+ #include "r4d.h"
++#include <rad_qwen4_cache_math.h>
++
+ #include "r4d_common.h"
+ #include "r4d_chain.h"
+ #include "r4d_fp8_wmma.h"
+@@ -2245,17 +2247,21 @@
+ constexpr uint32_t kGatherWideCols  = 8;       /* columns a lane, one sixteen-byte load */
+ static_assert(kGatherWideSlots <= kWave, "slot j is read off lane j");
+ 
+-template <uint32_t NW, bool F32 = false>
++template <uint32_t NW, bool F32 = false, bool FullRow = false>
+ __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
+     const uint16_t* __restrict__ ye, const void* __restrict__ ew,
+     const int32_t* __restrict__ inv, uint16_t* __restrict__ y,
+     uint32_t M, uint32_t n, uint32_t top_k, uint32_t ye_ld, uint32_t ew_ld, uint32_t y_ld,
+     const uint16_t* __restrict__ sh, const uint16_t* __restrict__ sg,
+     uint32_t sh_ld, uint32_t sg_ld, int sig) {
++    /* Eight waves cover all 2048 channels of one token in the Qwen4 prefill form.
++     * Adjacent waves then read adjacent pieces of the same eight expert rows. */
++    constexpr uint32_t slots = FullRow ? 8 : kGatherWideSlots;
+     const uint32_t lane = threadIdx.x % kWave;
+     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(threadIdx.x / kWave));
+-    const uint32_t t = blockIdx.x * NW + wave;
+-    const uint32_t c = (blockIdx.y * kWave + lane) * kGatherWideCols;
++    const uint32_t t = FullRow ? blockIdx.x : blockIdx.x * NW + wave;
++    const uint32_t column_group = FullRow ? wave : blockIdx.y;
++    const uint32_t c = (column_group * kWave + lane) * kGatherWideCols;
+     /* No barrier below, so a wave past the last token simply leaves. */
+     if (t >= M) return;
+ 
+@@ -2272,10 +2278,10 @@
+     } else {
+         wl = (int32_t)((const uint16_t*)ew)[(size_t)t * ew_ld + jl];
+     }
+-    int32_t si[kGatherWideSlots];
+-    float   sw[kGatherWideSlots];
+-#pragma unroll
+-    for (uint32_t j = 0; j < kGatherWideSlots; ++j) {
++    int32_t si[slots];
++    float   sw[slots];
++#pragma unroll
++    for (uint32_t j = 0; j < slots; ++j) {
+         si[j] = __builtin_amdgcn_readlane(il, (int)j);
+         const int32_t wj_raw = __builtin_amdgcn_readlane(wl, (int)j);
+         sw[j] = F32 ? __int_as_float(wj_raw) : bf16_to_f32((uint16_t)wj_raw);
+@@ -2284,10 +2290,10 @@
+     /* No break or continue in these loops: an early exit keeps the slot loop rolled and `yv` goes
+      * to scratch. Uniform branches over a constant trip count keep every slot in a register. A slot
+      * is live exactly where gather_kernel's loop would use it. */
+-    bool  lv[kGatherWideSlots];
+-    uint4 yv[kGatherWideSlots];
+-#pragma unroll
+-    for (uint32_t j = 0; j < kGatherWideSlots; ++j) {
++    bool  lv[slots];
++    uint4 yv[slots];
++#pragma unroll
++    for (uint32_t j = 0; j < slots; ++j) {
+         lv[j] = j < top_k && si[j] >= 0;
+         yv[j] = make_uint4(0, 0, 0, 0);
+         if (lv[j]) yv[j] = *(const uint4*)(ye + (size_t)si[j] * ye_ld + c);
+@@ -2305,7 +2311,7 @@
+ #pragma unroll
+     for (uint32_t q = 0; q < kGatherWideCols; ++q) acc[q] = 0.0f;
+ #pragma unroll
+-    for (uint32_t j = 0; j < kGatherWideSlots; ++j) {
++    for (uint32_t j = 0; j < slots; ++j) {
+         if (lv[j]) {
+             const float    wj   = sw[j];
+             const uint32_t d[4] = { yv[j].x, yv[j].y, yv[j].z, yv[j].w };
+@@ -3478,24 +3484,26 @@
+     if ((gpin == 0 && wide_ok) || gpin >= 2) {
+         constexpr uint32_t NW = 8;
+         const unsigned gw = (unsigned)((n + kWave * kGatherWideCols - 1) / (kWave * kGatherWideCols));
+-        if (ew->dtype == RAD_F32) {
+-            hipLaunchKernelGGL((gather_wide_kernel<NW, true>), dim3((unsigned)((M + NW - 1) / NW), gw),
+-                               dim3(NW * kWave), 0, (hipStream_t)s,
++        /* Smaller working sets can fit in cache with the original wave-per-token traversal. */
++        const bool full_row = gpin == 0 && M >= 1024 && n == NW * kWave * kGatherWideCols &&
++                              top_k == 8 && rad_qwen4_cache_splits();
++        const dim3 grid = full_row ? dim3((unsigned)M) : dim3((unsigned)((M + NW - 1) / NW), gw);
++        auto launch = [&](auto f32, auto complete_row) {
++            hipLaunchKernelGGL((gather_wide_kernel<NW, decltype(f32)::value, decltype(complete_row)::value>),
++                               grid, dim3(NW * kWave), 0, (hipStream_t)s,
+                                (const uint16_t*)ye->data, (const void*)ew->data, inv,
+                                (uint16_t*)Y->data, (uint32_t)M, (uint32_t)n, (uint32_t)top_k,
+                                (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,
+                                sh ? (const uint16_t*)sh->data : nullptr,
+-                               sh ? (const uint16_t*)sg->data : nullptr,
++                               sg ? (const uint16_t*)sg->data : nullptr,
+                                (uint32_t)sh_ld, (uint32_t)sg_ld, sig);
++        };
++        if (ew->dtype == RAD_F32) {
++            if (full_row) launch(std::true_type{}, std::true_type{});
++            else          launch(std::true_type{}, std::false_type{});
+         } else {
+-            hipLaunchKernelGGL((gather_wide_kernel<NW, false>), dim3((unsigned)((M + NW - 1) / NW), gw),
+-                               dim3(NW * kWave), 0, (hipStream_t)s,
+-                               (const uint16_t*)ye->data, (const void*)ew->data, inv,
+-                               (uint16_t*)Y->data, (uint32_t)M, (uint32_t)n, (uint32_t)top_k,
+-                               (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,
+-                               sh ? (const uint16_t*)sh->data : nullptr,
+-                               sh ? (const uint16_t*)sg->data : nullptr,
+-                               (uint32_t)sh_ld, (uint32_t)sg_ld, sig);
++            if (full_row) launch(std::false_type{}, std::true_type{});
++            else          launch(std::false_type{}, std::false_type{});
+         }
+         R4D_MOE_CHK();
+         return RAD_OK;

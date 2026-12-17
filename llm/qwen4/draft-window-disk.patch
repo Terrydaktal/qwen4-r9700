@@ -1,0 +1,1261 @@
+diff --git a/core/engine.cpp b/core/engine.cpp
+index b71f5e1..e7573e2 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -3300,7 +3300,9 @@ void Engine::disk_tick() {
+             for (const auto& w : P.ck_wait) {
+                 const DiskTier::Put p = disk_->put_ckpt(KJKey{ w.key.hi, w.key.lo }, w.pos,
+                                                         ck_store_.at(w.slot), w.slot,
+-                                                        mono_to_wall_ns(w.used_ns), {w.semantic.hi, w.semantic.lo});
++                                                        mono_to_wall_ns(w.used_ns), {w.semantic.hi, w.semantic.lo},
++                                                        disk_->config().draft_payload > 0
++                                                            ? lead.kv.draft_sidecar_source(w.slot) : nullptr);
+                 if (p != DiskTier::Put::Queued) done.push_back({ w, p == DiskTier::Put::OnDisk });
+             }
+             if (!done.empty()) {
+@@ -3336,7 +3338,13 @@ void Engine::disk_tick() {
+             const BlockHash k{ r.key.hi, r.key.lo };
+             if (!r.ok) ++bad;
+             if (r.store == KJ_BLOCKS) { lead.tiers.fetch_landed(k, r.dst_slot, r.ok, now); ++blocks; }
+-            else { lead.prefix.ckpt_fetch_landed(k, r.ok); ck += r.ok; }
++            else {
++                const int32_t slot = lead.prefix.ckpt_fetch_landed(k, r.ok);
++                if (slot >= 0 && slot == r.dst_slot && !r.draft.empty() &&
++                    lead.kv.import_draft_sidecar(slot, r.draft.data(), (int64_t)r.draft.size()) == RAD_OK)
++                    RAD_INFO("kv disk tier: restored DFlash2 window at token %lld", (long long)r.pos);
++                ck += r.ok;
++            }
+             if (!r.ok)
+                 RAD_WARN("kv disk tier: a %s slot failed its check (%s): served as a miss",
+                          r.store == KJ_BLOCKS ? "block" : "snapshot",
+diff --git a/core/engine_bringup.cpp b/core/engine_bringup.cpp
+index 1d48d09..98f2aaa 100644
+--- a/core/engine_bringup.cpp
++++ b/core/engine_bringup.cpp
+@@ -7345,6 +7345,7 @@ int Engine::open_disk_tier() {
+     c.ckpt_payload = ck_on ? ck_payload_bytes_ : 0;
+     c.ckpt_pitch = ck_on ? ck_pitch : 0;
+     c.ckpt_slots = ck_on ? ck_bytes / ck_pitch : 0;
++    if (ck_on && ranks_.size() == 1) c.draft_payload = lead.kv.draft_sidecar_bytes();
+     c.block_slots = (total - c.ckpt_slots * std::max<int64_t>(ck_pitch, 0)) / entry_pitch;
+     c.block_tokens = (int)pc.block_size();
+     c.ttl_s = cfg_.prefix_cache_disk_ttl;
+diff --git a/core/mem/draft_sidecar.cpp b/core/mem/draft_sidecar.cpp
+new file mode 100644
+index 0000000..477a6a2
+--- /dev/null
++++ b/core/mem/draft_sidecar.cpp
+@@ -0,0 +1,301 @@
++#include "mem/draft_sidecar.h"
++
++#include <algorithm>
++#include <cerrno>
++#include <cinttypes>
++#include <cstdio>
++#include <cstring>
++#include <dirent.h>
++#include <fcntl.h>
++#include <limits>
++#include <sys/stat.h>
++#include <sys/statvfs.h>
++#include <unistd.h>
++
++namespace rad {
++
++namespace {
++
++constexpr char kDir[] = "draft-sidecars-v1";
++constexpr char kTemp[] = ".writing";
++constexpr uint32_t kMagic = 0x31574452u;   /* "RDW1" little-endian */
++
++struct Header {
++    uint64_t prefix_hi, prefix_lo;
++    int64_t pos;
++    uint64_t checkpoint_epoch, length;
++    std::array<char, 64> fingerprint;
++    uint32_t magic, checkpoint_crc, payload_crc, header_crc;
++
++    DraftSidecarStore::Key key() const {
++        return {{prefix_hi, prefix_lo}, pos, checkpoint_crc, checkpoint_epoch};
++    }
++};
++static_assert(sizeof(Header) == 120 && offsetof(Header, header_crc) == 116);
++
++std::string filename(KJKey key) {
++    char name[39];
++    std::snprintf(name, sizeof name, "%016" PRIx64 "%016" PRIx64 ".draft", key.hi, key.lo);
++    return name;
++}
++
++bool is_sidecar(const std::string& name) {
++    if (name.size() != 38 || name.compare(32, 6, ".draft") != 0) return false;
++    return std::all_of(name.begin(), name.begin() + 32, [](char c) {
++        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
++    });
++}
++
++template <typename Pointer, typename Transfer>
++bool transfer_all(int fd, Pointer bytes, size_t size, Transfer transfer) {
++    while (size) {
++        const ssize_t n = transfer(fd, bytes, size);
++        if (n < 0 && errno == EINTR) continue;
++        if (n <= 0) return false;
++        bytes += n;
++        size -= static_cast<size_t>(n);
++    }
++    return true;
++}
++
++bool read_header(int fd, const struct stat& st, const std::array<char, 64>& fp, size_t size, Header* h) {
++    return S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600 && st.st_uid == geteuid() &&
++           st.st_nlink == 1 && st.st_size == static_cast<off_t>(sizeof(Header) + size) &&
++           transfer_all(fd, reinterpret_cast<char*>(h), sizeof(*h), ::read) &&
++           h->magic == kMagic && h->length == size && h->fingerprint == fp &&
++           h->key().prefix.valid() && h->pos > 0 &&
++           h->header_crc == crc32c(h, offsetof(Header, header_crc));
++}
++
++bool enough_space(int fd, uint64_t required) {
++    struct statvfs vfs{};
++    if (::fstatvfs(fd, &vfs) != 0 || vfs.f_frsize == 0) return false;
++    return required / vfs.f_frsize + (required % vfs.f_frsize != 0) <= vfs.f_bavail;
++}
++
++uint64_t mtime_ns(const struct stat& st) {
++    if (st.st_mtim.tv_sec < 0) return 0;
++    return static_cast<uint64_t>(st.st_mtim.tv_sec) * 1000000000ull + st.st_mtim.tv_nsec;
++}
++
++}  /* namespace */
++
++DraftSidecarStore::~DraftSidecarStore() { close(); }
++
++bool DraftSidecarStore::open(const std::string& disk_tier_dir, const TierFingerprint& fp, size_t size,
++                            size_t capacity, int64_t keep_free_bytes, bool sync) {
++    std::lock_guard file_lock(files_mu_);
++    close_locked();
++    if (size == 0 || size > static_cast<size_t>(std::numeric_limits<ssize_t>::max()) - sizeof(Header) ||
++        capacity == 0 || keep_free_bytes < 0) return false;
++
++    const int base = ::open(disk_tier_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++    if (base < 0) return false;
++    if (::mkdirat(base, kDir, 0700) != 0 && errno != EEXIST) {
++        ::close(base);
++        return false;
++    }
++    dir_fd_ = ::openat(base, kDir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++    if (dir_fd_ >= 0 && sync && ::fsync(base) != 0) close_locked();
++    ::close(base);
++    if (dir_fd_ < 0) return false;
++
++    struct stat directory{};
++    if (::fstat(dir_fd_, &directory) != 0 || (directory.st_mode & 0777) != 0700 ||
++        directory.st_uid != geteuid() || (::unlinkat(dir_fd_, kTemp, 0) != 0 && errno != ENOENT)) {
++        close_locked();
++        return false;
++    }
++
++    const std::string sha = fp.sha_hex();
++    std::copy_n(sha.begin(), fingerprint_.size(), fingerprint_.begin());
++    payload_bytes_ = size;
++    capacity_ = capacity;
++    keep_free_bytes_ = static_cast<uint64_t>(keep_free_bytes);
++    sync_ = sync;
++
++    const int scan_fd = ::openat(dir_fd_, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++    DIR* scan = scan_fd >= 0 ? ::fdopendir(scan_fd) : nullptr;
++    if (!scan) {
++        if (scan_fd >= 0) ::close(scan_fd);
++        close_locked();
++        return false;
++    }
++    bool ok = true;
++    while (ok) {
++        errno = 0;
++        const auto* item = ::readdir(scan);
++        if (!item) {
++            ok = errno == 0;
++            break;
++        }
++        const std::string name = item->d_name;
++        if (!is_sidecar(name)) continue;
++        const int fd = ::openat(dir_fd_, name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++        Header h{};
++        struct stat st{};
++        const bool valid = fd >= 0 && ::fstat(fd, &st) == 0 &&
++                           read_header(fd, st, fingerprint_, size, &h) && filename(h.key().prefix) == name;
++        if (fd >= 0) ::close(fd);
++        if (!valid) {
++            ok = ::unlinkat(dir_fd_, name.c_str(), 0) == 0 || errno == ENOENT;
++            continue;
++        }
++        std::lock_guard catalog_lock(catalog_mu_);
++        entries_.emplace(h.key().prefix, Entry{h.key(), std::min(mtime_ns(st), wall_ns_now())});
++    }
++    ::closedir(scan);
++    if (!ok || !make_room_locked({}) || (sync_ && ::fsync(dir_fd_) != 0)) {
++        close_locked();
++        return false;
++    }
++    std::lock_guard catalog_lock(catalog_mu_);
++    enabled_ = true;
++    return true;
++}
++
++void DraftSidecarStore::close_locked() {
++    if (dir_fd_ >= 0) ::close(dir_fd_);
++    dir_fd_ = -1;
++    std::lock_guard catalog_lock(catalog_mu_);
++    entries_.clear();
++    enabled_ = false;
++}
++
++void DraftSidecarStore::close() {
++    std::lock_guard file_lock(files_mu_);
++    close_locked();
++}
++
++bool DraftSidecarStore::enabled() const {
++    std::lock_guard catalog_lock(catalog_mu_);
++    return enabled_;
++}
++
++bool DraftSidecarStore::contains(KJKey prefix, int64_t pos) const {
++    std::lock_guard catalog_lock(catalog_mu_);
++    const auto it = entries_.find(prefix);
++    return enabled_ && it != entries_.end() && it->second.key.pos == pos;
++}
++
++bool DraftSidecarStore::erase_locked(KJKey prefix) {
++    if (::unlinkat(dir_fd_, filename(prefix).c_str(), 0) != 0 && errno != ENOENT) return false;
++    std::lock_guard catalog_lock(catalog_mu_);
++    entries_.erase(prefix);
++    return true;
++}
++
++bool DraftSidecarStore::make_room_locked(KJKey incoming) {
++    for (;;) {
++        KJKey victim;
++        {
++            std::lock_guard catalog_lock(catalog_mu_);
++            const size_t extra = incoming.valid() && !entries_.contains(incoming);
++            if (entries_.size() + extra <= capacity_) return true;
++            const auto least = std::min_element(entries_.begin(), entries_.end(), [](const auto& a, const auto& b) {
++                if (a.second.used_ns != b.second.used_ns) return a.second.used_ns < b.second.used_ns;
++                if (a.first.hi != b.first.hi) return a.first.hi < b.first.hi;
++                return a.first.lo < b.first.lo;
++            });
++            victim = least->first;
++        }
++        if (!erase_locked(victim)) return false;
++    }
++}
++
++bool DraftSidecarStore::write(const Key& key, const void* bytes, size_t size) {
++    std::lock_guard file_lock(files_mu_);
++    const size_t record_bytes = sizeof(Header) + payload_bytes_;
++    if (dir_fd_ < 0 || !key.prefix.valid() || key.pos <= 0 || !bytes || size != payload_bytes_ ||
++        !enough_space(dir_fd_, keep_free_bytes_ + record_bytes)) return false;
++
++    Header h{key.prefix.hi, key.prefix.lo, key.pos, key.checkpoint_epoch, size, fingerprint_,
++             kMagic, key.checkpoint_crc, crc32c(bytes, size), 0};
++    h.header_crc = crc32c(&h, offsetof(Header, header_crc));
++    const int fd = ::openat(dir_fd_, kTemp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
++    if (fd < 0) return false;
++    const bool written =
++        ::fchmod(fd, 0600) == 0 &&
++        transfer_all(fd, reinterpret_cast<const char*>(&h), sizeof(h), ::write) &&
++        transfer_all(fd, static_cast<const char*>(bytes), size, ::write) &&
++        (!sync_ || ::fdatasync(fd) == 0);
++    const bool closed = ::close(fd) == 0;
++    if (!written || !closed || !make_room_locked(key.prefix) ||
++        ::renameat(dir_fd_, kTemp, dir_fd_, filename(key.prefix).c_str()) != 0) {
++        ::unlinkat(dir_fd_, kTemp, 0);
++        return false;
++    }
++    {
++        std::lock_guard catalog_lock(catalog_mu_);
++        entries_[key.prefix] = {key, wall_ns_now()};
++    }
++    return !sync_ || ::fsync(dir_fd_) == 0;
++}
++
++bool DraftSidecarStore::read(const Key& key, void* bytes, size_t size) {
++    int fd;
++    std::array<char, 64> fp;
++    const auto name = filename(key.prefix);
++    {
++        std::lock_guard file_lock(files_mu_);
++        if (dir_fd_ < 0 || !bytes || size != payload_bytes_) return false;
++        {
++            std::lock_guard catalog_lock(catalog_mu_);
++            const auto it = entries_.find(key.prefix);
++            if (it == entries_.end() || !(it->second.key == key)) return false;
++        }
++        fd = ::openat(dir_fd_, name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++        if (fd < 0) {
++            (void)erase_locked(key.prefix);
++            return false;
++        }
++        fp = fingerprint_;
++    }
++
++    struct stat opened{};
++    Header h{};
++    const bool stat_ok = ::fstat(fd, &opened) == 0;
++    const bool header_ok = stat_ok && read_header(fd, opened, fp, size, &h) && h.key() == key;
++    const bool ok = header_ok && transfer_all(fd, static_cast<char*>(bytes), size, ::read) &&
++                    crc32c(bytes, size) == h.payload_crc;
++    if (header_ok && !ok) std::memset(bytes, 0, size);
++
++    std::lock_guard file_lock(files_mu_);
++    struct stat current{};
++    if (stat_ok && dir_fd_ >= 0 && ::fstatat(dir_fd_, name.c_str(), &current, AT_SYMLINK_NOFOLLOW) == 0 &&
++        opened.st_dev == current.st_dev && opened.st_ino == current.st_ino) {
++        if (ok) {
++            const auto now = wall_ns_now();
++            const timespec dates[2] = {{0, UTIME_OMIT},
++                {static_cast<time_t>(now / 1000000000ull), static_cast<long>(now % 1000000000ull)}};
++            (void)::futimens(fd, dates);
++            std::lock_guard catalog_lock(catalog_mu_);
++            const auto it = entries_.find(key.prefix);
++            if (it != entries_.end()) it->second.used_ns = now;
++        } else {
++            (void)erase_locked(key.prefix);
++        }
++    }
++    ::close(fd);
++    return ok;
++}
++
++void DraftSidecarStore::erase(KJKey prefix) {
++    std::lock_guard file_lock(files_mu_);
++    if (dir_fd_ >= 0 && erase_locked(prefix) && sync_) (void)::fsync(dir_fd_);
++}
++
++void DraftSidecarStore::clear() {
++    std::lock_guard file_lock(files_mu_);
++    if (dir_fd_ < 0) return;
++    std::vector<KJKey> keys;
++    {
++        std::lock_guard catalog_lock(catalog_mu_);
++        keys.reserve(entries_.size());
++        for (const auto& [key, unused] : entries_) keys.push_back(key);
++    }
++    for (const auto& key : keys) (void)erase_locked(key);
++    if (sync_) (void)::fsync(dir_fd_);
++}
++
++}  /* namespace rad */
+diff --git a/core/mem/draft_sidecar.h b/core/mem/draft_sidecar.h
+new file mode 100644
+index 0000000..25c0af0
+--- /dev/null
++++ b/core/mem/draft_sidecar.h
+@@ -0,0 +1,64 @@
++/* Durable draft KV windows kept next to the tier's ordinary checkpoints. */
++#pragma once
++
++#include "mem/kvjournal.h"
++
++#include <array>
++#include <mutex>
++
++namespace rad {
++
++class DraftSidecarStore {
++public:
++    struct Key {
++        KJKey prefix;
++        int64_t pos = 0;
++        uint32_t checkpoint_crc = 0;
++        uint64_t checkpoint_epoch = 0;
++        bool operator==(const Key&) const = default;
++    };
++
++    DraftSidecarStore() = default;
++    ~DraftSidecarStore();
++    DraftSidecarStore(const DraftSidecarStore&) = delete;
++    DraftSidecarStore& operator=(const DraftSidecarStore&) = delete;
++
++    /* The caller holds the disk tier gate until all sidecar I/O is quiescent and the store
++     * is closed. Only contains() and enabled() are suitable for the scheduler thread. */
++    bool open(const std::string& disk_tier_dir, const TierFingerprint& fp, size_t payload_bytes,
++              size_t capacity, int64_t keep_free_bytes = 0, bool sync = true);
++    void close();
++    bool enabled() const;
++
++    /* A header match guides checkpoint selection. read() verifies the ordinary checkpoint's
++     * seal, the sidecar's full identity, and the raw draft bytes before publishing a hit. */
++    bool contains(KJKey prefix, int64_t pos) const;
++    bool write(const Key& key, const void* bytes, size_t size);
++    bool read(const Key& key, void* bytes, size_t size);
++    void erase(KJKey prefix);
++    void clear();
++
++private:
++    struct Entry {
++        Key key;
++        uint64_t used_ns;
++    };
++
++    void close_locked();
++    bool erase_locked(KJKey prefix);
++    bool make_room_locked(KJKey incoming);
++
++    /* The catalog lock is never held across file I/O. File mutations are serialized while
++     * readers hold their own descriptor across the payload read and verification. */
++    mutable std::mutex catalog_mu_;
++    std::mutex files_mu_;
++    std::unordered_map<KJKey, Entry, KJKeyHash> entries_;
++    bool enabled_ = false;
++    int dir_fd_ = -1;
++    std::array<char, 64> fingerprint_{};
++    size_t payload_bytes_ = 0, capacity_ = 0;
++    uint64_t keep_free_bytes_ = 0;
++    bool sync_ = true;
++};
++
++}  /* namespace rad */
+diff --git a/core/mem/kv.cpp b/core/mem/kv.cpp
+index 0262b1f..92272eb 100644
+--- a/core/mem/kv.cpp
++++ b/core/mem/kv.cpp
+@@ -1800,18 +1800,44 @@ void KVManager::mark_draft_window(int32_t slot, bool valid) {
+ 
+ bool KVManager::has_draft_window(int32_t slot) const {
+     return slot >= 0 && (size_t)slot < draft_valid_.size() && draft_valid_[(size_t)slot] &&
+-           checkpoint_held(slot) && draft_store_->enabled();
++           checkpoint_held(slot) && draft_store_enabled();
+ }
+ 
+ int KVManager::copy_draft_window(int32_t slot, bool save, RadStream s, const std::vector<int32_t>& rows) {
+     char* image = draft_store_ ? (char*)draft_store_->at(slot) : nullptr;
+     if (!image || !checkpoint_held(slot)) return RAD_E_INVAL;
++    const int64_t bytes = draft_window_bytes();
++    if (bytes <= 0 || draft_rank_off_ < 0 || draft_rank_off_ > draft_store_->slot_bytes() - bytes)
++        return RAD_E_INVAL;
+     ck_segs_.clear();
+-    RAD_TRY(append_window_copies(image + draft_rank_off_, draft_window_bytes(), save, rows, true));
++    std::vector<DraftPadding> padding;
++    RAD_TRY(append_window_copies(image + draft_rank_off_, bytes, save, rows, true,
++                                 save ? &padding : nullptr));
++    for (const auto& range : padding)
++        RAD_TRY(rad_memset_async(range.dst, 0, range.bytes, s));
+     if (ck_segs_.empty()) return RAD_OK;
+     return rad_memcpy_list_async(ck_segs_.data(), (int)ck_segs_.size(), 0, s);
+ }
+ 
++int64_t KVManager::draft_sidecar_bytes() const {
++    return draft_rank_off_ == 0 && draft_store_enabled() ? draft_store_->slot_bytes() : 0;
++}
++
++const void* KVManager::draft_sidecar_source(int32_t slot) const {
++    if (draft_sidecar_bytes() <= 0 || !has_draft_window(slot)) return nullptr;
++    return draft_store_->at(slot);
++}
++
++int KVManager::import_draft_sidecar(int32_t slot, const void* src, int64_t bytes) {
++    if (!src || bytes <= 0 || bytes != draft_sidecar_bytes() || !checkpoint_held(slot))
++        return RAD_E_INVAL;
++    void* dst = draft_store_->at(slot);
++    if (!dst || has_draft_window(slot)) return RAD_E_STATE;
++    std::memcpy(dst, src, (size_t)bytes);
++    mark_draft_window(slot, true);
++    return RAD_OK;
++}
++
+ /* A full store makes the caller run its retention policy and retry. */
+ void KVManager::set_checkpoint_store(CheckpointStore* store, int64_t rank_off) {
+     ck_store_ = store && store->enabled() ? store : nullptr;
+@@ -1822,6 +1848,7 @@ int KVManager::alloc_checkpoint(int32_t* slot_out) {
+     if (!ck_store_ || checkpoint_bytes_ <= 0) return RAD_E_FULL;
+     const int32_t slot = ck_store_->alloc();
+     if (slot < 0) return RAD_E_FULL;
++    mark_draft_window(slot, false);
+     *slot_out = slot;
+     return RAD_OK;
+ }
+@@ -2098,7 +2125,8 @@ int KVManager::checkpoint_copy_at(char* ck, const int32_t* state_slots, int n_sl
+ }
+ 
+ int KVManager::append_window_copies(char* dst, int64_t bytes, bool save,
+-                                    const std::vector<int32_t>& rows, bool ram_draft) {
++                                    const std::vector<int32_t>& rows, bool ram_draft,
++                                    std::vector<DraftPadding>* padding) {
+     const char* dir = save ? "save" : "restore";
+     int64_t off = 0;
+     size_t wi = 0;
+@@ -2113,11 +2141,22 @@ int KVManager::append_window_copies(char* dst, int64_t bytes, bool save,
+                     dir, (int)g, rows.size(), (long long)wi);
+             return RAD_E_STATE;
+         }
+-        if (off + p.window_blocks * p.bytes_per_block > bytes) {
++        const int64_t group_bytes = p.window_blocks * p.bytes_per_block;
++        if (off + group_bytes > bytes) {
+             RAD_ERR("checkpoint window group %d needs more than the slot's %lld "
+                     "bytes a rank", (int)g, (long long)bytes);
+             return RAD_E_STATE;
+         }
++        if (padding) {
++            const auto begin = rows.begin() + row0;
++            const auto end = rows.begin() + wi;
++            const auto unwritten = std::find_if(begin, end, [](int32_t block) { return block < 0; });
++            if (unwritten != end) {
++                /* Initialize unused rows before copying populated rows into a reused slot. */
++                const int64_t offset = (unwritten - begin) * p.bytes_per_block;
++                padding->push_back({dst + off + offset, group_bytes - offset});
++            }
++        }
+         const int64_t lb = p.layer_bytes_per_block();
+         const int64_t lstride = p.layer_stride();
+         for (int64_t j = 0; j < p.window_blocks; ++j) {
+@@ -2144,7 +2183,7 @@ int KVManager::append_window_copies(char* dst, int64_t bytes, bool save,
+                 }
+             }
+         }
+-        off += p.window_blocks * p.bytes_per_block;
++        off += group_bytes;
+     }
+     return RAD_OK;
+ }
+diff --git a/core/mem/kv.h b/core/mem/kv.h
+index 5811a9a..5dfc082 100644
+--- a/core/mem/kv.h
++++ b/core/mem/kv.h
+@@ -646,6 +646,12 @@ public:
+     bool draft_store_enabled() const { return draft_store_ && draft_store_->enabled(); }
+     bool has_draft_window(int32_t slot) const;
+     int copy_draft_window(int32_t slot, bool save, RadStream stream, const std::vector<int32_t>& rows);
++    /* The leader exposes an entire sidecar, including every rank's shard. The caller must
++     * complete all stream writes before reading it and hold the checkpoint slot until the
++     * last reader finishes. Import publishes a fully validated payload into a fresh slot. */
++    int64_t draft_sidecar_bytes() const;
++    const void* draft_sidecar_source(int32_t slot) const;
++    int import_draft_sidecar(int32_t slot, const void* src, int64_t bytes);
+     void    set_checkpoint_store(CheckpointStore* store, int64_t rank_off);
+     int64_t checkpoint_bytes() const { return checkpoint_bytes_; }
+     int64_t checkpoint_rank_off() const { return ck_rank_off_; }
+@@ -831,8 +837,10 @@ private:
+     std::unordered_map<uint64_t, Seq> seqs_;
+     std::vector<BlockCopy> pending_;
+ 
++    struct DraftPadding { char* dst; int64_t bytes; };
+     int append_window_copies(char* dst, int64_t bytes, bool save,
+-                             const std::vector<int32_t>& rows, bool ram_draft);
++                             const std::vector<int32_t>& rows, bool ram_draft,
++                             std::vector<DraftPadding>* padding = nullptr);
+     HostArena* draft_store_ = nullptr;
+     int64_t draft_rank_off_ = 0;
+     std::vector<uint8_t> draft_valid_;
+diff --git a/core/mem/kvdisk.cpp b/core/mem/kvdisk.cpp
+index cf50b5e..9044ce9 100644
+--- a/core/mem/kvdisk.cpp
++++ b/core/mem/kvdisk.cpp
+@@ -248,6 +248,12 @@ int DiskTier::open(const Config& c) {
+     }
+     const double replay_s = (double)(rad_mono_ns() - t0) * 1e-9;
+ 
++    if (cfg_.draft_payload > 0 && cfg_.ckpt_slots > 0 &&
++        !draft_sidecars_.open(cfg_.dir, cfg_.fp, (size_t)cfg_.draft_payload,
++                              (size_t)std::min<int64_t>(8, cfg_.ckpt_slots), cfg_.keep_free_bytes,
++                              cfg_.sync))
++        RAD_WARN("kv disk tier: draft companions unavailable; checkpoints can still be restored");
++
+     stop_ = false;
+     rstop_ = false;
+     paused_ = cfg_.start_paused;
+@@ -298,6 +304,7 @@ void DiskTier::close() {
+         for (auto& t : readers_) t.join();
+         readers_.clear();
+     }
++    draft_sidecars_.close();
+     journal_.close();
+     for (Store& st : st_) {
+         st.file.close();
+@@ -467,7 +474,7 @@ DiskTier::Put DiskTier::put_block(const KJKey& key, const KJKey& parent, int64_t
+ }
+ 
+ DiskTier::Put DiskTier::put_ckpt(const KJKey& key, int64_t pos, void* src, int32_t src_slot,
+-                                 uint64_t use_wall_ns, KJKey semantic) {
++                                 uint64_t use_wall_ns, KJKey semantic, const void* draft_src) {
+     if (!enabled_ || cfg_.ckpt_slots <= 0) return Put::Off;
+     {
+         std::lock_guard lk(mu_);
+@@ -485,6 +492,7 @@ DiskTier::Put DiskTier::put_ckpt(const KJKey& key, int64_t pos, void* src, int32
+     op.src = src;
+     op.src_slot = src_slot;
+     op.use_wall = use_wall_ns;
++    op.draft_src = draft_src;
+     std::lock_guard lk(qmu_);
+     if (q_ckpts_ >= cfg_.queue_ckpts) {
+         stats_.skipped.fetch_add(1, std::memory_order_relaxed);
+@@ -626,6 +634,11 @@ void DiskTier::flush_journal(std::vector<KJRecord>* jr) {
+     if (journal_.append(jr->data(), jr->size()) != RAD_OK)
+         RAD_WARN("kv disk tier: journal append failed (%zu records): %s", jr->size(), std::strerror(errno));
+     if (cfg_.sync) (void)journal_.sync();
++    for (const auto& record : *jr) {
++        if (record.kind == (uint8_t)KJKind::Reset) draft_sidecars_.clear();
++        else if (record.kind == (uint8_t)KJKind::Free && record.store == KJ_CKPTS)
++            draft_sidecars_.erase(record.key());
++    }
+     stats_.sync_ns.fetch_add((int64_t)(rad_mono_ns() - t0), std::memory_order_relaxed);
+     jr->clear();
+ }
+@@ -729,6 +742,12 @@ void DiskTier::process(std::vector<Op>& batch) {
+     flush_journal(&jr);
+ }
+ 
++static DraftSidecarStore::Key draft_sidecar_key(const void* slot, int64_t pitch) {
++    SlotHeader header;
++    std::memcpy(&header, (const char*)slot + pitch - kSlotHeaderBytes, sizeof header);
++    return {{header.key_hi, header.key_lo}, header.pos, header.payload_crc, header.epoch};
++}
++
+ void DiskTier::do_writes(std::vector<Op>& w, std::vector<KJRecord>* jr) {
+     const uint64_t t0 = rad_mono_ns();
+     const size_t n = w.size();
+@@ -810,6 +829,11 @@ void DiskTier::do_writes(std::vector<Op>& w, std::vector<KJRecord>* jr) {
+     }
+     flush_journal(jr);
+     stats_.sync_ns.fetch_add((int64_t)(rad_mono_ns() - t1), std::memory_order_relaxed);
++    if (draft_sidecars_.enabled())
++        for (size_t i = 0; i < n; ++i)
++            if (ok[i] && w[i].store == KJ_CKPTS && w[i].draft_src)
++                (void)draft_sidecars_.write(draft_sidecar_key(w[i].src, cfg_.ckpt_pitch),
++                                            w[i].draft_src, (size_t)cfg_.draft_payload);
+     /* 6. Findable, and the sources released. Shallowest first: lru_insert then puts each deeper
+      * entry at its stamp group's front in O(1), and the deepest ends least valuable. */
+     {
+@@ -986,8 +1010,16 @@ void DiskTier::reader_main() {
+                 if (rc != RAD_OK) { r.ok = false; r.verdict = SLOT_BAD_HEADER; continue; }
+                 r.verdict = slot_verify(r.dst, P, PL, (uint8_t)s, fp16_, r.key, r.pos, r.tokens, r.n_tok);
+                 r.ok = r.verdict == SLOT_OK;
+-                if (r.ok) ++verified;
+-                else stats_.verify_failures.fetch_add(1, std::memory_order_relaxed);
++                if (!r.ok) {
++                    stats_.verify_failures.fetch_add(1, std::memory_order_relaxed);
++                    continue;
++                }
++                ++verified;
++                if (s == KJ_CKPTS && has_draft_window(r.key, r.pos)) {
++                    r.draft.resize((size_t)cfg_.draft_payload);
++                    if (!draft_sidecars_.read(draft_sidecar_key(r.dst, P), r.draft.data(), r.draft.size()))
++                        r.draft.clear();
++                }
+             }
+             if (J.progress && rc == RAD_OK)
+                 J.progress->finish_verification(verify_start, s == KJ_BLOCKS ? verified : 0, verified * P);
+diff --git a/core/mem/kvdisk.h b/core/mem/kvdisk.h
+index 498ce88..3aa2d7d 100644
+--- a/core/mem/kvdisk.h
++++ b/core/mem/kvdisk.h
+@@ -30,6 +30,7 @@
+  */
+ #pragma once
+ #include "device/directio.h"
++#include "mem/draft_sidecar.h"
+ #include "mem/kvjournal.h"
+ #include "sched/metrics_common.h"
+ 
+@@ -54,6 +55,7 @@ public:
+         TierFingerprint fp;
+         int64_t block_payload = 0, block_pitch = 0, block_slots = 0;
+         int64_t ckpt_payload = 0, ckpt_pitch = 0, ckpt_slots = 0;
++        int64_t draft_payload = 0;      /* optional RAM draft slot, stored separately */
+         int     block_tokens = 0;        /* <= kKJTokens */
+         int64_t ttl_s = 0;               /* --prefix-cache-disk-ttl; 0 is capacity only */
+         int64_t keep_free_bytes = 0;     /* refuse to open when fallocating would leave less */
+@@ -96,6 +98,7 @@ public:
+         int32_t dst_slot = -1;           /* the caller's host slot, carried through */
+         bool    ok = false;
+         int     verdict = -1;            /* SlotVerdict; -1 not found on disk */
++        std::vector<uint8_t> draft;       /* verified companion, if present */
+     };
+     struct Fetched {
+         uint64_t id = 0;
+@@ -173,7 +176,7 @@ public:
+     Put put_block(const KJKey& key, const KJKey& parent, int64_t depth, const int32_t* toks,
+                   int n_tok, void* src, int32_t src_slot, uint64_t use_wall_ns = 0);
+     Put put_ckpt(const KJKey& key, int64_t pos, void* src, int32_t src_slot,
+-                 uint64_t use_wall_ns = 0, KJKey semantic = {});
++                 uint64_t use_wall_ns = 0, KJKey semantic = {}, const void* draft_src = nullptr);
+     /* The key is gone (a client's delete, a failed read): FREE it, in order after any write of it
+      * already queued. */
+     void free_key(int store, const KJKey& key);
+@@ -183,6 +186,9 @@ public:
+     /* Everything goes (POST /reset_prefix_cache). */
+     void reset();
+     bool has(int store, const KJKey& key) const;
++    bool has_draft_window(const KJKey& key, int64_t pos) const {
++        return draft_sidecars_.contains(key, pos);
++    }
+ 
+     /* Read `reads` (each dst one pitch of the store) on the reader pool; the result comes back
+      * through drain(). Returns the fetch id and optionally publishes the job's counters. */
+@@ -236,6 +242,7 @@ private:
+         void*   src = nullptr;
+         int32_t src_slot = -1;
+         uint64_t use_wall = 0;
++        const void* draft_src = nullptr; /* immutable until the checkpoint write lands */
+     };
+     struct ReadJob {
+         uint64_t id = 0;
+@@ -271,6 +278,7 @@ private:
+     TierGate gate_;
+     uint8_t fp16_[16] = {};
+     KVJournal journal_;
++    DraftSidecarStore draft_sidecars_;
+     std::vector<BlockRec> boot_blocks_;
+     std::vector<CkptRec> boot_ckpts_;
+ 
+diff --git a/core/mem/prefix.cpp b/core/mem/prefix.cpp
+index 3adb471..9a05aaf 100644
+--- a/core/mem/prefix.cpp
++++ b/core/mem/prefix.cpp
+@@ -518,10 +518,16 @@ void PrefixCache::release_response_restore(uint64_t request) {
+ 
+ /* ------------------------------------------------------------------ full attention */
+ 
++bool PrefixCache::draft_window_available(const BlockHash& key, const Ckpt& c, bool plan_disk) const {
++    if (c.valid && kv_->has_draft_window(c.slot)) return true;
++    return plan_disk && (c.slot < 0 || c.fetching) && c.on_disk && disk_ &&
++           disk_->has_draft_window({key.hi, key.lo}, c.pos);
++}
++
+ std::vector<BlockHash> PrefixCache::chain_all(const std::vector<int32_t>& tokens,
+                                               const std::vector<MMContentKey>& mm,
+                                               int64_t n_blocks, bool resolve, const HitCap* cap,
+-                                              int64_t* skipped_checkpoint) const {
++                                              int64_t* skipped_checkpoint, bool plan_disk) const {
+     std::vector<BlockHash> hs;
+     hs.reserve((size_t)n_blocks);
+     BlockHash parent;
+@@ -535,26 +541,45 @@ std::vector<BlockHash> PrefixCache::chain_all(const std::vector<int32_t>& tokens
+     if (resolve && (exact_pages_ || strict)) {
+         /* Resolve one immutable chain. A missing interior page invalidates that whole
+          * checkpoint; an older, independently complete checkpoint may still be usable. */
++        const bool bounded = cap && !strict && exact_pages_ && has_linear_;
++        auto fallback = ck_by_prefix_.end();
+         for (auto pos = ck_positions_.upper_bound(n_blocks * block_size_); pos != ck_positions_.begin();) {
+             const size_t count = (size_t)((--pos)->first / block_size_);
+             if (!count) continue;
++            if (fallback != ck_by_prefix_.end() && fallback->second.pos - pos->first > cap->max_give_back)
++                break;
+             auto it = exact_ckpts_.find(hs[count - 1]);
+             const auto ck = ck_by_prefix_.find(it == exact_ckpts_.end() ? hs[count - 1] : it->second);
+             if (ck == ck_by_prefix_.end()) continue;
+             const Ckpt& c = ck->second;
+-            if ((int64_t)count > limit && !(c.valid && kv_->has_draft_window(c.slot))) {
+-                if (skipped_checkpoint && !*skipped_checkpoint && (c.valid || c.on_disk) &&
+-                    (!exact_pages_ || page_chain(ck->first, count, nullptr, !c.semantic.valid())))
+-                    *skipped_checkpoint = c.pos;
++            if (bounded && !c.valid && !(plan_disk && c.on_disk)) continue;
++            if ((bounded || strict) && c.pos > cap->tokens && !draft_window_available(ck->first, c, plan_disk)) {
++                // Keep the deepest complete chain as the sampled fallback. An earlier
++                // checkpoint can have independent physical pages for the same prompt.
++                if ((strict || fallback == ck_by_prefix_.end()) && (c.valid || c.on_disk) &&
++                    (!exact_pages_ || page_chain(ck->first, count, nullptr, !c.semantic.valid()))) {
++                    if (bounded) fallback = ck;
++                    if (strict && skipped_checkpoint && !*skipped_checkpoint) *skipped_checkpoint = c.pos;
++                }
+                 continue;
+             }
+             if (!exact_pages_ || page_chain(ck->first, count, &hs, !c.semantic.valid())) {
+-                // A complete RAM window can use this deeper checkpoint immediately.
+-                limit = std::max(limit, (int64_t)count);
++                if (fallback != ck_by_prefix_.end()) {
++                    if (skipped_checkpoint) *skipped_checkpoint = fallback->second.pos;
++                    limit = (int64_t)count;
++                    fallback = ck_by_prefix_.end();
++                } else {
++                    limit = std::max(limit, (int64_t)count);
++                }
+                 break;
+             }
+             hs[count - 1] = {};  /* never fall back to an unrelated payload at this boundary */
+         }
++        if (fallback != ck_by_prefix_.end()) {
++            const Ckpt& c = fallback->second;
++            limit = c.pos / block_size_;
++            page_chain(fallback->first, (size_t)limit, &hs, !c.semantic.valid());
++        }
+     }
+     hs.resize((size_t)limit);
+     return hs;
+@@ -638,7 +663,7 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
+ 
+     const int64_t n_full = (int64_t)tokens.size() / block_size_;
+     int64_t skipped_checkpoint = 0;
+-    const int64_t available = cap && cap->require_refill
++    const int64_t available = cap && (cap->require_refill || (exact_pages_ && has_linear_))
+         ? ((int64_t)tokens.size() - 1) / block_size_ : n_full;
+     std::vector<BlockHash> hs = chain_all(tokens, mm, available, true, cap, &skipped_checkpoint);
+ 
+@@ -735,14 +760,14 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
+ }
+ 
+ PrefixPreview PrefixCache::preview(const std::vector<int32_t>& tokens, int64_t reuse_grid,
+-                                  const std::vector<MMContentKey>& mm) const {
++                                  const std::vector<MMContentKey>& mm, const HitCap* cap) const {
+     PrefixPreview result;
+     result.revision = preview_revision();
+     if (!enabled_ || tokens.empty() || block_size_ <= 0) return result;
+ 
+     /* As in lookup() and disk_fetch_plan(), keep a token for computing the next logit. */
+-    const int64_t n_full = ((int64_t)tokens.size() - 1) / block_size_;
+-    const std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
++    const auto hs = chain_all(tokens, mm, ((int64_t)tokens.size() - 1) / block_size_, true, cap, nullptr, true);
++    const int64_t n_full = (int64_t)hs.size();
+     const auto copies = tiers_ ? tiers_->off_device_copies(hs.data(), n_full)
+                                : std::vector<IdleTiers::CacheCopies>();
+     const bool uses_host_mirror = std::any_of(groups_.begin(), groups_.end(), [this](int32_t g) {
+@@ -774,6 +799,7 @@ PrefixPreview PrefixCache::preview(const std::vector<int32_t>& tokens, int64_t r
+             checkpoint_in_memory = c.valid && c.slot >= 0;
+             checkpoint_on_disk = c.on_disk;
+             if (!checkpoint_in_memory && !checkpoint_on_disk) continue;
++            if (cap) result.draft_ready = pos <= cap->tokens || draft_window_available(key, c, true);
+         }
+         if (!disk_needed && checkpoint_in_memory) {
+             result.memory_matched_tokens = pos;
+@@ -2248,7 +2274,7 @@ void PrefixCache::disk_fetch_plan(const std::vector<int32_t>& tokens,
+     if (!enabled_ || !tiers_ || !disk_ || tokens.empty() || block_size_ <= 0) return;
+     const int64_t n_full = ((int64_t)tokens.size() - 1) / block_size_;
+     if (n_full <= 0) return;
+-    std::vector<BlockHash> hs = chain_all(tokens, mm, n_full, true, cap);
++    std::vector<BlockHash> hs = chain_all(tokens, mm, n_full, true, cap, nullptr, true);
+     int64_t reach = 0;
+     for (; reach < (int64_t)hs.size(); ++reach) {
+         auto it = map_.find(hs[(size_t)reach]);
+@@ -2332,9 +2358,9 @@ int PrefixCache::attach_for_fetch(const BlockHash& key, int32_t* slot_out) {
+     return RAD_OK;
+ }
+ 
+-void PrefixCache::ckpt_fetch_landed(const BlockHash& key, bool ok) {
++int32_t PrefixCache::ckpt_fetch_landed(const BlockHash& key, bool ok) {
+     auto it = ck_by_prefix_.find(key);
+-    if (it == ck_by_prefix_.end()) return;
++    if (it == ck_by_prefix_.end() || !it->second.fetching) return -1;
+     Ckpt& c = it->second;
+     c.fetching = false;
+     if (ok) {
+@@ -2347,12 +2373,13 @@ void PrefixCache::ckpt_fetch_landed(const BlockHash& key, bool ok) {
+         c.session = (1ull << 63) | ++synth_session_;
+         ck_by_session_[c.session].push_back(key);
+         if (tiers_) tiers_->note_snapshot(key, c.slot, c.pos);
+-        return;
++        return c.slot;
+     }
+     /* Failed its verify: a miss, and the disk copy goes. */
+     if (disk_) disk_->free_key(KJ_CKPTS, kjk(key));
+     c.on_disk = false;
+     retire_ckpt(it);
++    return -1;
+ }
+ 
+ void PrefixCache::adopt_disk_entry(const BlockHash& key, const BlockHash& parent,
+diff --git a/core/mem/prefix.h b/core/mem/prefix.h
+index 6e87013..94e11d2 100644
+--- a/core/mem/prefix.h
++++ b/core/mem/prefix.h
+@@ -109,6 +109,7 @@ struct CacheHit {
+ 
+ struct PrefixPreview {
+     int64_t matched_tokens = 0;         /* contiguous memory and disk copies */
++    bool draft_ready = false; /* the selected checkpoint carries or can refill its draft window */
+     int64_t memory_matched_tokens = 0;  /* contiguous device and host copies */
+     uint64_t revision = 0;
+     int64_t vram_tokens = 0, ram_tokens = 0; /* full paged backing within the in-memory prefix */
+@@ -326,7 +327,7 @@ public:
+ 
+     /* Inspect the indexed prefix and media identities without touching or transferring pages. */
+     PrefixPreview preview(const std::vector<int32_t>& tokens, int64_t reuse_grid = 0,
+-                          const std::vector<MMContentKey>& mm = {}) const;
++                          const std::vector<MMContentKey>& mm = {}, const HitCap* cap = nullptr) const;
+     uint64_t preview_revision() const;
+     std::shared_ptr<DiskPrefixProbe> disk_prefix_probe(const std::vector<int32_t>& tokens,
+         const std::vector<MMContentKey>& mm, int64_t reuse_grid,
+@@ -622,7 +623,7 @@ public:
+     void plan_session_prefetch(const std::string& label, DiskFetchPlan* out) const;
+     /* A store slot for a detached snapshot's fetch; held against eviction until it lands. */
+     int  attach_for_fetch(const BlockHash& key, int32_t* slot_out);
+-    void ckpt_fetch_landed(const BlockHash& key, bool ok);
++    int32_t ckpt_fetch_landed(const BlockHash& key, bool ok);
+     /* Boot: the journal's entries and snapshots, as off-device entries and detached snapshots. */
+     void adopt_disk_entry(const BlockHash& key, const BlockHash& parent, const int32_t* toks,
+                           int n_tok, uint64_t used_ns);
+@@ -699,7 +700,8 @@ private:
+     std::vector<BlockHash> chain_all(const std::vector<int32_t>& tokens,
+                                      const std::vector<MMContentKey>& mm,
+                                      int64_t n_blocks, bool resolve = true, const HitCap* cap = nullptr,
+-                                     int64_t* skipped_checkpoint = nullptr) const;
++                                     int64_t* skipped_checkpoint = nullptr, bool plan_disk = false) const;
++    bool draft_window_available(const BlockHash& key, const Ckpt& c, bool plan_disk) const;
+     bool page_chain(BlockHash tip, size_t count, std::vector<BlockHash>* out, bool legacy = false) const;
+     BlockHash new_page();
+     struct ResponseEnd {
+diff --git a/core/sched/mem_iface.h b/core/sched/mem_iface.h
+index b6c8269..1529c4e 100644
+--- a/core/sched/mem_iface.h
++++ b/core/sched/mem_iface.h
+@@ -248,7 +248,7 @@ struct IPrefixCache {
+         return RAD_E_UNSUPPORTED;
+     }
+     virtual uint64_t preview_revision() const { return 0; }
+-    virtual bool prefer_response_scope(const Request&) const { return false; }
++    virtual bool prefer_response_scope(const Request&, const HitCap* = nullptr) const { return false; }
+     virtual bool supports_response_capture() const { return false; }
+     virtual void end_scope(const Request&) {}
+     virtual bool save_response_grid(const Request&, int64_t, int32_t, int64_t) { return false; }
+@@ -693,13 +693,21 @@ struct PCBinding final : IPrefixCache {
+         commit_checkpoint(r, pos);
+         return true;
+     }
+-    bool prefer_response_scope(const Request& r) const override {
++    bool prefer_response_scope(const Request& r, const HitCap* cap = nullptr) const override {
+         media_keys(r, &mm_, salt_id, false);
+         const auto public_mm = mm_;
+         response_scope_key(r.session_label, &mm_);
+-        const auto previous = m->preview(r.prompt, 0, mm_);
++        // Greedy replay already qualifies a specific cache scope before strict refill.
++        // Only the sampled policy trades a deeper hit for a nearby draft-ready one.
++        if (cap && cap->require_refill) cap = nullptr;
++        const auto previous = m->preview(r.prompt, 0, mm_, cap);
+         if (!previous.matched_tokens) return false;
+-        const auto base = m->preview(r.prompt, 0, public_mm);
++        const auto base = m->preview(r.prompt, 0, public_mm, cap);
++        if (cap && base.matched_tokens && base.draft_ready != previous.draft_ready) {
++            const auto lost = previous.draft_ready ? base.matched_tokens - previous.matched_tokens
++                                                  : previous.matched_tokens - base.matched_tokens;
++            if (lost <= cap->max_give_back) return previous.draft_ready;
++        }
+         return previous.matched_tokens > base.matched_tokens ||
+                (previous.matched_tokens == base.matched_tokens &&
+                 previous.memory_matched_tokens > base.memory_matched_tokens);
+diff --git a/core/sched/scheduler.cpp b/core/sched/scheduler.cpp
+index b2835ac..cc73ed7 100644
+--- a/core/sched/scheduler.cpp
++++ b/core/sched/scheduler.cpp
+@@ -2402,7 +2402,8 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
+             RAD_DEBUG("request %llu resumed its completed answer at %lld tokens",
+                       (unsigned long long)r.id, (long long)r.n_cached);
+         } else if (!r.response_end_lineage) {
+-            r.response_end_lineage = pc_->prefer_response_scope(r);
++            HitCap cap;
++            r.response_end_lineage = pc_->prefer_response_scope(r, refill_cap(r, &cap) ? &cap : nullptr);
+         }
+     }
+ 
+diff --git a/tests/draft_sidecar_test.cpp b/tests/draft_sidecar_test.cpp
+new file mode 100644
+index 0000000..966a09b
+--- /dev/null
++++ b/tests/draft_sidecar_test.cpp
+@@ -0,0 +1,180 @@
++#include "rad_test.h"
++
++#include "mem/draft_sidecar.h"
++
++#include <array>
++#include <fstream>
++#include <limits>
++#include <thread>
++
++using namespace rad;
++
++namespace {
++
++constexpr size_t kSize = 4096;
++using Payload = std::array<char, kSize>;
++
++DraftSidecarStore::Key key(uint64_t i) {
++    return {{i, 0x5a}, static_cast<int64_t>(i * 2048), static_cast<uint32_t>(i), i + 10};
++}
++
++std::string sidecar_path(const std::string& root, KJKey key) {
++    char name[80];
++    std::snprintf(name, sizeof name, "/draft-sidecars-v1/%016llx%016llx.draft",
++                  static_cast<unsigned long long>(key.hi), static_cast<unsigned long long>(key.lo));
++    return root + name;
++}
++
++TierFingerprint fingerprint(const std::string& revision = "release1") {
++    TierFingerprint fp;
++    fp.add("runtime", revision);
++    return fp;
++}
++
++}  /* namespace */
++
++TEST(sidecar_round_trip_after_reopen_without_touching_tier_files) {
++    const auto dir = radtest::make_tmp_dir("draft-sidecar");
++    {
++        std::ofstream ordinary(dir + "/ckpts.bin");
++        ordinary << "ordinary tier";
++    }
++    const auto k = key(1);
++    Payload data{}, out{};
++    data.fill('\x7b');
++    DraftSidecarStore t;
++    REQUIRE(t.open(dir, fingerprint(), data.size(), 2));
++    CHECK(t.write(k, data.data(), data.size()));
++    t.close();
++    CHECK(!t.contains(k.prefix, k.pos));
++    REQUIRE(t.open(dir, fingerprint(), data.size(), 2));
++    CHECK(t.contains(k.prefix, k.pos));
++    CHECK(!t.contains(k.prefix, k.pos + 1));
++    CHECK(t.read(k, out.data(), out.size()));
++    CHECK(out == data);
++    std::ifstream ordinary(dir + "/ckpts.bin");
++    std::string text;
++    std::getline(ordinary, text);
++    CHECK_EQ(text, std::string("ordinary tier"));
++}
++
++TEST(sidecar_seals_enforce_epoch_payload_crc_and_position_without_removing_new_record) {
++    const auto dir = radtest::make_tmp_dir("draft-sidecar-seal");
++    auto k = key(2);
++    Payload data{}, out{};
++    DraftSidecarStore t;
++    REQUIRE(t.open(dir, fingerprint(), data.size(), 2));
++    CHECK(t.write(k, data.data(), data.size()));
++    auto stale = k;
++    stale.checkpoint_epoch--;
++    CHECK(!t.read(stale, out.data(), out.size()));
++    stale = k;
++    stale.checkpoint_crc ^= 0x80;
++    CHECK(!t.read(stale, out.data(), out.size()));
++    stale = k;
++    stale.pos++;
++    CHECK(!t.read(stale, out.data(), out.size()));
++    CHECK(t.contains(k.prefix, k.pos));
++    CHECK(t.read(k, out.data(), out.size()));
++    CHECK(!t.read(k, out.data(), out.size() - 1));
++}
++
++TEST(sidecar_payload_corruption_removes_only_the_matching_file) {
++    const auto dir = radtest::make_tmp_dir("draft-sidecar-corrupt");
++    const auto k = key(3);
++    Payload data{}, out{};
++    data.fill('p');
++    DraftSidecarStore t;
++    REQUIRE(t.open(dir, fingerprint(), data.size(), 2));
++    CHECK(t.write(k, data.data(), data.size()));
++    {
++        std::fstream file(sidecar_path(dir, k.prefix), std::ios::in | std::ios::out | std::ios::binary);
++        REQUIRE(static_cast<bool>(file));
++        file.seekp(-1, std::ios::end);
++        file.put('q');
++    }
++    CHECK(t.contains(k.prefix, k.pos));
++    CHECK(!t.read(k, out.data(), out.size()));
++    CHECK(!t.contains(k.prefix, k.pos));
++    CHECK(!std::filesystem::exists(sidecar_path(dir, k.prefix)));
++    CHECK(out == Payload{});
++}
++
++TEST(sidecar_startup_removes_interrupted_and_incompatible_records) {
++    const auto dir = radtest::make_tmp_dir("draft-sidecar-fingerprint");
++    const auto k = key(4);
++    Payload data{};
++    DraftSidecarStore t;
++    REQUIRE(t.open(dir, fingerprint(), data.size(), 1));
++    CHECK(t.write(k, data.data(), data.size()));
++    t.close();
++    std::ofstream(dir + "/draft-sidecars-v1/.writing") << "partial transfer";
++    REQUIRE(t.open(dir, fingerprint("release2"), data.size(), 1));
++    CHECK(!t.contains(k.prefix, k.pos));
++    CHECK(!std::filesystem::exists(sidecar_path(dir, k.prefix)));
++    CHECK(!std::filesystem::exists(dir + "/draft-sidecars-v1/.writing"));
++}
++
++TEST(sidecar_capacity_uses_read_recency_across_reopen) {
++    const auto dir = radtest::make_tmp_dir("draft-sidecar-recency");
++    const auto first = key(5), second = key(6), third = key(7);
++    Payload data{};
++    DraftSidecarStore t;
++    REQUIRE(t.open(dir, fingerprint(), data.size(), 2));
++    CHECK(t.write(first, data.data(), data.size()));
++    CHECK(t.write(second, data.data(), data.size()));
++    CHECK(t.read(first, data.data(), data.size()));
++    t.close();
++    REQUIRE(t.open(dir, fingerprint(), data.size(), 2));
++    CHECK(t.write(third, data.data(), data.size()));
++    CHECK(t.contains(first.prefix, first.pos));
++    CHECK(!t.contains(second.prefix, second.pos));
++    CHECK(t.contains(third.prefix, third.pos));
++    t.erase(first.prefix);
++    CHECK(!t.contains(first.prefix, first.pos));
++    t.clear();
++    CHECK(!t.contains(third.prefix, third.pos));
++    t.close();
++    REQUIRE(t.open(dir, fingerprint(), data.size(), 2));
++    CHECK(!t.contains(first.prefix, first.pos));
++    CHECK(!t.contains(third.prefix, third.pos));
++}
++
++TEST(sidecar_reader_and_writer_do_not_remove_a_replacement_with_the_same_prefix) {
++    const auto dir = radtest::make_tmp_dir("draft-sidecar-replace");
++    auto older = key(8), newer = older;
++    ++newer.checkpoint_epoch;
++    Payload old_data{}, new_data{};
++    old_data.fill('a');
++    new_data.fill('b');
++    DraftSidecarStore t;
++    REQUIRE(t.open(dir, fingerprint(), old_data.size(), 1, 0, false));
++    CHECK(t.write(older, old_data.data(), old_data.size()));
++
++    std::thread reader([&] {
++        for (int i = 0; i < 32; ++i) {
++            Payload out{};
++            if (t.read(older, out.data(), out.size())) CHECK(out == old_data);
++        }
++    });
++    for (int i = 0; i < 8; ++i) CHECK(t.write(newer, new_data.data(), new_data.size()));
++    reader.join();
++
++    Payload out{};
++    CHECK(!t.read(older, out.data(), out.size()));
++    CHECK(t.read(newer, out.data(), out.size()));
++    CHECK(out == new_data);
++}
++
++TEST(sidecar_write_respects_filesystem_reserve) {
++    const auto dir = radtest::make_tmp_dir("draft-sidecar-reserve");
++    const auto k = key(9);
++    Payload data{};
++    DraftSidecarStore t;
++    REQUIRE(t.open(dir, fingerprint(), data.size(), 1, std::numeric_limits<int64_t>::max()));
++    CHECK(!t.write(k, data.data(), data.size()));
++    CHECK(!t.contains(k.prefix, k.pos));
++    CHECK(!std::filesystem::exists(dir + "/draft-sidecars-v1/.writing"));
++}
++
++RAD_TEST_MAIN()
+diff --git a/tests/kvdisk_test.cpp b/tests/kvdisk_test.cpp
+index 06a59f4..40f131e 100644
+--- a/tests/kvdisk_test.cpp
++++ b/tests/kvdisk_test.cpp
+@@ -11,6 +11,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <filesystem>
++#include <fstream>
+ #include <random>
+ #include <string>
+ #include <thread>
+@@ -71,6 +72,60 @@ void drain_all(DiskTier& t, std::vector<DiskTier::Landed>* l, std::vector<DiskTi
+ 
+ }  /* namespace */
+ 
++TEST(disk_checkpoint_restores_draft_companion_across_restart_and_ignores_corruption) {
++    const std::string d = fresh("drafter-companion");
++    auto config = cfg(d, 4, 2);
++    config.draft_payload = 8192;
++    Aligned src((size_t)config.ckpt_pitch * 2), dst((size_t)config.ckpt_pitch);
++    std::memset(src.p, 0x72, (size_t)kCkPayload);
++    std::memcpy(src.at(config.ckpt_pitch), src.p, (size_t)kCkPayload);
++    std::vector<uint8_t> draft((size_t)config.draft_payload, 0xc4);
++    draft[17] = 0x81;
++    DiskTier tier;
++    CHECK_OK(tier.open(config));
++    REQUIRE(tier.put_ckpt(K(1), 120832, src.p, 0, 0, {}, draft.data()) == DiskTier::Put::Queued);
++    REQUIRE(tier.put_ckpt(K(2), 118784, src.at(config.ckpt_pitch), 1) == DiskTier::Put::Queued);
++    tier.quiesce();
++    tier.close();
++
++    CHECK_OK(tier.open(config));
++    auto fetch = [&](uint64_t key, int64_t pos, const std::vector<uint8_t>& expected) {
++        DiskTier::Read read;
++        read.store = KJ_CKPTS;
++        read.key = K(key);
++        read.pos = pos;
++        read.dst = dst.p;
++        (void)tier.fetch({read});
++        std::vector<DiskTier::Fetched> completed;
++        drain_all(tier, nullptr, nullptr, &completed);
++        REQUIRE(completed.size() == 1);
++        REQUIRE(completed[0].reads.size() == 1);
++        REQUIRE(completed[0].reads[0].ok);
++        CHECK(std::memcmp(dst.p, src.p, (size_t)kCkPayload) == 0);
++        CHECK(completed[0].reads[0].draft == expected);
++    };
++    CHECK(tier.has_draft_window(K(1), 120832));
++    CHECK(!tier.has_draft_window(K(2), 118784));
++    fetch(1, 120832, draft);
++    fetch(2, 118784, {});
++
++    size_t files = 0;
++    for (const auto& entry : std::filesystem::directory_iterator(d + "/draft-sidecars-v1")) {
++        if (!entry.is_regular_file()) continue;
++        std::fstream file(entry.path(), std::ios::in | std::ios::out | std::ios::binary);
++        REQUIRE(file.good());
++        file.seekp(-1, std::ios::end);
++        file.put('\0');
++        REQUIRE(file.good());
++        ++files;
++    }
++    REQUIRE(files == 1);
++    fetch(1, 120832, {});
++    CHECK(!tier.has_draft_window(K(1), 120832));
++    tier.close();
++    std::filesystem::remove_all(d);
++}
++
+ /* Many entries written, the store closed and reopened, every entry read back bit-identical, and
+  * the boot live set carrying parents, depths and tokens. */
+ TEST(disk_write_reopen_read_identical) {
+diff --git a/tests/mem_test.cpp b/tests/mem_test.cpp
+index 81b6e10..3753e41 100644
+--- a/tests/mem_test.cpp
++++ b/tests/mem_test.cpp
+@@ -8031,6 +8031,12 @@ TEST(first_cold_decode_grid_inherits_the_published_pages_without_exposing_its_st
+     auto follow = turn(2, cat(r.prompt, r.output), {});
+     follow.session_label = r.session_label;
+     REQUIRE(binding.prefer_response_scope(follow));
++    // The private 128-token tip lacks a draft window, while the public 64-token
++    // checkpoint leaves enough prompt to rebuild it. Respect the giveback bound.
++    const HitCap affordable{96, 64};
++    const HitCap costly{96, 63};
++    CHECK(!binding.prefer_response_scope(follow, &affordable));
++    CHECK(binding.prefer_response_scope(follow, &costly));
+     CHECK_EQ(binding.lookup(follow, nullptr, nullptr).n_linear_tokens, 64);
+     follow.response_end_lineage = true;
+     CHECK_EQ(binding.lookup(follow, nullptr, nullptr).n_linear_tokens, 128);
+@@ -10648,7 +10654,7 @@ TEST(disk_tier_the_host_tier_stages_a_conversation_larger_than_itself) {
+     t.set_disk(nullptr);
+ }
+ 
+-TEST(greedy_draft_refill_fetches_and_adopts_the_earlier_snapshots_own_pages) {
++TEST(draft_refill_fetches_and_adopts_the_earlier_snapshots_own_pages) {
+     TierFixture x;
+     REQUIRE_EQ(x.build(true, 4), RAD_OK);
+     auto& f = x.f;
+@@ -10680,7 +10686,11 @@ TEST(greedy_draft_refill_fetches_and_adopts_the_earlier_snapshots_own_pages) {
+     // The 64-token giveback exceeds the ordinary sampled policy's 32-token budget.
+     const HitCap strict{113, 32, true};
+     const HitCap sampled{113, 32};
++    const HitCap bounded{113, 64};
+     PrefixCache::DiskFetchPlan plan;
++    f.pc.disk_fetch_plan(prompt, {}, &plan, &bounded);
++    CHECK(plan.blocks == early);
++    CHECK_EQ(plan.ckpt_pos, 64);
+     f.pc.disk_fetch_plan(prompt, {}, &plan, &sampled);
+     CHECK(plan.blocks == tip);
+     CHECK_EQ(plan.ckpt_pos, 128);
+@@ -10714,11 +10724,15 @@ TEST(greedy_draft_refill_fetches_and_adopts_the_earlier_snapshots_own_pages) {
+     f.pc.ckpt_fetch_landed(tip.back(), true);
+     CHECK_EQ(f.pc.lookup(prompt, {}, nullptr, &strict).checkpoint_slot, slot);
+     CHECK_EQ(f.pc.lookup(prompt, {}, nullptr, &sampled).checkpoint_slot, deep_slot);
++    const auto bounded_hit = f.pc.lookup(prompt, {}, nullptr, &bounded);
++    CHECK_EQ(bounded_hit.checkpoint_slot, slot);
++    CHECK_EQ(bounded_hit.given_back, 64);
+ 
+     HostArena ram;
+     REQUIRE_EQ(ram.open(128, 128 * 4), RAD_OK);
+     f.kv.set_draft_store(&ram, 0);
+     f.kv.mark_draft_window(deep_slot, true);
++    CHECK_EQ(f.pc.lookup(prompt, {}, nullptr, &bounded).checkpoint_slot, deep_slot);
+     CHECK_EQ(f.pc.lookup(prompt, {}, nullptr, &strict).checkpoint_slot, deep_slot);
+     CHECK_EQ(f.pc.lookup(prompt, {}, nullptr, &strict).given_back, 0);
+     f.pc.set_disk(nullptr);

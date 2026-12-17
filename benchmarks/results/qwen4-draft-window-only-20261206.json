@@ -1,0 +1,209 @@
+{
+  "date_utc": "2026-12-06",
+  "hardware": "Radeon Pro R9700",
+  "model": "qwen4-35b-a3b-uncensored",
+  "radiance_sha256": "21743e90e55645f4873cbcad8473fb534b247c39db78de709d5dd65e644c43f9",
+  "production_config_sha256": "4f998fcb19c2e3119ba877f1a4b0cd37d563f40fa6adb8594e40a4968dec0d12",
+  "checkpoint_interval": 2048,
+  "candidate_config_change": {
+    "checkpoint-draft-window": true
+  },
+  "method": {
+    "arms": "One baseline and one candidate on the same GPU and executable, each on a fresh isolated disk cache. Both resolved the same prefill chunk geometry. Each ran one cold and one immediate warm pass with identical prompt bytes. The long prompt included two generated swatch images and was followed by a short chat continuation.",
+    "sampling": "Temperature zero and seed 42. Exact equality uses the streamed generated token IDs, including whether they terminated at the token limit or stopped on their own.",
+    "ttft": "Client wall time to the first streamed token ID. Cold and warm figures represent one paired run each.",
+    "restart": "Restarted the candidate with its own isolated store, loaded the same short prompt and observed a positive disk wait plus 14,336 cached tokens.",
+    "abi": "Each isolated store wrote a different fingerprint. Production retained its original fingerprint and reopened all 63 recorded snapshots."
+  },
+  "test_tier_fingerprints": [
+    {
+      "arm": "baseline",
+      "sha256": "c4a85d5593652c9c1fffe3df2510697a6e6da8528ac9535b2ae7eb34314b2dbc",
+      "snapshot": "payload=68120100 interval=2048 window=0 r0=68120100:kv_gdn_state/2/30/62914560/0:kv_gdn_conv/3/30/4915200/0:kv_qsa_tail/2/10/28160/0:kv_ple_tok/3/1/36/0:kv_ple_conv/3/1/262144/0"
+    },
+    {
+      "arm": "draft-window",
+      "sha256": "2ea50a3531f06bec7224b13df76f64f73b992f6149e45ce9661aeeea7cfead7c",
+      "snapshot": "payload=73486500 interval=2048 window=1 r0=73486500:kv_gdn_state/2/30/62914560/0:kv_gdn_conv/3/30/4915200/0:kv_qsa_tail/2/10/28160/0:kv_ple_tok/3/1/36/0:kv_ple_conv/3/1/262144/0:kv_draft/1/5/0/129"
+    }
+  ],
+  "production_tier_sha256_after": "b293f68356d63c35b3b5b27b496ab1e970d276244656d15a5de43773d0790533",
+  "comparison": {
+    "short-cold": {
+      "baseline": {
+        "prompt_tokens": 14832,
+        "cached_tokens": 0,
+        "output_tokens": 11,
+        "ttft_ms": 1458.556,
+        "wall_ms": 1510.121,
+        "token_sha256": "6ceccc8492860a272f93cdf94d7415e8574f9efd920f3a7f4fa2012c47058ab9",
+        "recomputed_tokens": 14832,
+        "prefill_ms": 1454.448251,
+        "disk_wait_ms": 0.0,
+        "gpu_image_encode_ms": null,
+        "gpu_image_cache_hits": null
+      },
+      "draft_window": {
+        "prompt_tokens": 14832,
+        "cached_tokens": 0,
+        "output_tokens": 11,
+        "ttft_ms": 1478.305,
+        "wall_ms": 1529.492,
+        "token_sha256": "6ceccc8492860a272f93cdf94d7415e8574f9efd920f3a7f4fa2012c47058ab9",
+        "recomputed_tokens": 14832,
+        "prefill_ms": 1473.984555,
+        "disk_wait_ms": 0.0,
+        "gpu_image_encode_ms": null,
+        "gpu_image_cache_hits": null
+      },
+      "same_prompt": true,
+      "same_tokens": true
+    },
+    "short-warm": {
+      "baseline": {
+        "prompt_tokens": 14832,
+        "cached_tokens": 12288,
+        "output_tokens": 11,
+        "ttft_ms": 311.326,
+        "wall_ms": 370.816,
+        "token_sha256": "6ceccc8492860a272f93cdf94d7415e8574f9efd920f3a7f4fa2012c47058ab9",
+        "recomputed_tokens": 2544,
+        "prefill_ms": 307.710042,
+        "disk_wait_ms": 0.0,
+        "gpu_image_encode_ms": null,
+        "gpu_image_cache_hits": null
+      },
+      "draft_window": {
+        "prompt_tokens": 14832,
+        "cached_tokens": 14336,
+        "output_tokens": 11,
+        "ttft_ms": 75.111,
+        "wall_ms": 143.815,
+        "token_sha256": "6ceccc8492860a272f93cdf94d7415e8574f9efd920f3a7f4fa2012c47058ab9",
+        "recomputed_tokens": 496,
+        "prefill_ms": 71.621363,
+        "disk_wait_ms": 0.0,
+        "gpu_image_encode_ms": null,
+        "gpu_image_cache_hits": null
+      },
+      "same_prompt": true,
+      "same_tokens": true
+    },
+    "long-images-cold": {
+      "baseline": {
+        "prompt_tokens": 167529,
+        "cached_tokens": 0,
+        "output_tokens": 48,
+        "ttft_ms": 17721.515,
+        "wall_ms": 18027.471,
+        "token_sha256": "880375726f727334055efea64ec0f910e8568096b128ccad74dabe6bb21441ca",
+        "recomputed_tokens": 167529,
+        "prefill_ms": 17685.902141,
+        "disk_wait_ms": 0.0,
+        "gpu_image_encode_ms": 16.347433,
+        "gpu_image_cache_hits": 0
+      },
+      "draft_window": {
+        "prompt_tokens": 167529,
+        "cached_tokens": 0,
+        "output_tokens": 48,
+        "ttft_ms": 17845.341,
+        "wall_ms": 18149.674,
+        "token_sha256": "880375726f727334055efea64ec0f910e8568096b128ccad74dabe6bb21441ca",
+        "recomputed_tokens": 167529,
+        "prefill_ms": 17810.20145,
+        "disk_wait_ms": 0.0,
+        "gpu_image_encode_ms": 16.249752,
+        "gpu_image_cache_hits": 0
+      },
+      "same_prompt": true,
+      "same_tokens": true
+    },
+    "long-images-warm": {
+      "baseline": {
+        "prompt_tokens": 167529,
+        "cached_tokens": 163840,
+        "output_tokens": 48,
+        "ttft_ms": 513.812,
+        "wall_ms": 918.766,
+        "token_sha256": "c264ff1b9d0cb644a7873a16e5757be41577dcc3837303ffe3b6c82fa18300f3",
+        "recomputed_tokens": 3689,
+        "prefill_ms": 493.441371,
+        "disk_wait_ms": 0.0,
+        "gpu_image_encode_ms": 0.0,
+        "gpu_image_cache_hits": 2
+      },
+      "draft_window": {
+        "prompt_tokens": 167529,
+        "cached_tokens": 165888,
+        "output_tokens": 48,
+        "ttft_ms": 228.446,
+        "wall_ms": 609.806,
+        "token_sha256": "2a8ee304e48e45fac1639d421f6fafa18d723cc87030d8f27cc3fe80be9478ea",
+        "recomputed_tokens": 1641,
+        "prefill_ms": 206.80209499999998,
+        "disk_wait_ms": 0.0,
+        "gpu_image_encode_ms": 0.0,
+        "gpu_image_cache_hits": 2
+      },
+      "same_prompt": true,
+      "same_tokens": false
+    },
+    "long-images-followup": {
+      "baseline": {
+        "prompt_tokens": 167595,
+        "cached_tokens": 163840,
+        "output_tokens": 8,
+        "ttft_ms": 521.572,
+        "wall_ms": 584.343,
+        "token_sha256": "30afee7cbf3df91c73b5b1613ed7404f80da8a98d96c468c04a0ccbd827c14f8",
+        "recomputed_tokens": 3755,
+        "prefill_ms": 498.969359,
+        "disk_wait_ms": 0.0,
+        "gpu_image_encode_ms": 0.0,
+        "gpu_image_cache_hits": 2
+      },
+      "draft_window": {
+        "prompt_tokens": 167595,
+        "cached_tokens": 165888,
+        "output_tokens": 8,
+        "ttft_ms": 235.738,
+        "wall_ms": 299.283,
+        "token_sha256": "30afee7cbf3df91c73b5b1613ed7404f80da8a98d96c468c04a0ccbd827c14f8",
+        "recomputed_tokens": 1707,
+        "prefill_ms": 213.37807099999998,
+        "disk_wait_ms": 0.0,
+        "gpu_image_encode_ms": 0.0,
+        "gpu_image_cache_hits": 2
+      },
+      "same_prompt": true,
+      "same_tokens": true
+    },
+    "candidate_disk_restore": {
+      "prompt_tokens": 14832,
+      "cached_tokens": 14336,
+      "output_tokens": 12,
+      "ttft_ms": 176.94,
+      "wall_ms": 228.644,
+      "token_sha256": "8747548c43b3c5669fc8e0133ac1f81ef3a5547be4c836541e86f5e8b7dde43c",
+      "recomputed_tokens": 496,
+      "prefill_ms": 88.022453,
+      "disk_wait_ms": 80.78048799999999,
+      "gpu_image_encode_ms": null,
+      "gpu_image_cache_hits": null,
+      "tokens_match_candidate_cold": false,
+      "tokens_match_candidate_warm": false
+    },
+    "cold_warm_parity": {
+      "baseline": {
+        "short": true,
+        "long-images": false
+      },
+      "draft_window": {
+        "short": true,
+        "long-images": false
+      }
+    }
+  },
+  "production_decision": "Keep production configuration. The flag saves 2048 tokens of recomputation but changes the disk format. The candidate's short disk restore and long warm run differed from its cold output. The baseline also showed cold/warm divergence on the long prompt."
+}

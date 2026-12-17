@@ -1,0 +1,1967 @@
+diff --git a/core/CMakeLists.txt b/core/CMakeLists.txt
+--- a/core/CMakeLists.txt
++++ b/core/CMakeLists.txt
+@@ -92,6 +92,10 @@
+   # Step bookkeeping on the card: acceptance and the next pass's positions (sched/advance.h).
+   target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sched/advance.hip)
+   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/sched/advance.hip PROPERTIES LANGUAGE HIP)
++  target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/mem/response_end.hip)
++  # Match libr4d's replay, including the rounding between each multiplication and addition.
++  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/mem/response_end.hip PROPERTIES
++                              LANGUAGE HIP COMPILE_OPTIONS "-ffp-contract=off")
+   # Weight-table entries written in stream order, values passed as arguments (runtime/wtab.h).
+   target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wtab.hip)
+   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/runtime/wtab.hip PROPERTIES LANGUAGE HIP)
+diff --git a/core/config.cpp b/core/config.cpp
+--- a/core/config.cpp
++++ b/core/config.cpp
+@@ -1074,6 +1074,9 @@
+                 "keep the block drafter's window in RAM beside resident checkpoints;\n"
+                 "                                    disk snapshots keep their existing format",
+                 &Config::checkpoint_draft_window_ram),
++        opt_flag("--checkpoint-response-end",
++                "retain the processed end of a completed chat for a matching follow-up",
++                &Config::checkpoint_response_end),
+         opt_bool("--prefix-resume", "MODE",
+                 "where a prefix hit resumes: exact (default) only where\n"
+                 "                                    an idle server's cold prefill of the prompt starts a\n"
+diff --git a/core/engine.cpp b/core/engine.cpp
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -51,6 +51,10 @@
+ #include <sys/mman.h>
+ #include <unistd.h>
+ 
++#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
++extern "C" int rad_response_end_gdn(const float*, const float*, float*, int64_t, int, int, int, void*);
++#endif
++
+ namespace rad {
+ 
+ /* Owner ids for the device layer (engine_owner), one per engine; 0 is no engine. */
+@@ -1836,14 +1840,41 @@
+         /* Then the next step's forward pass, before this step is read back. Its rows continue from
+          * the card's acceptance and verify the new drafts; its sampler waits for this step's
+          * commit. The card runs straight on while the host waits, commits and stages. */
+-        st = issue_ahead(&ahead);
+-        if (st < 0) return fail_loop(st);
++        // A response-end or crossed-grid capture needs the current verify intact
++        // until commit. Other steps can issue the next forward during the drafter.
++        const bool watch_end = response_end_enabled_ && !tree_ && pipelining_ &&
++            std::any_of(plan.e.begin(), plan.e.end(), [](const StepEntry& e) {
++                return e.produces_token && e.req && response_end_session(*e.req);
++            });
++        if (!watch_end) {
++            st = issue_ahead(&ahead);
++            if (st < 0) return fail_loop(st);
++        }
+         st = embedding_ ? collect_pooled(b, so) : collect_step(b, so);
+         /* The CPU tail (core/runtime/cputail.h): merges that ran past the watchdog (the card
+          * recomputed them, the output is correct) and the switch-off, logged. */
+         for (auto& rk : ranks_) rk->ctx.ct_poll();
+         if (t_on) phase_mark(PH_COLLECT);
+         if (st < 0) return fail_loop(st);
++        if (watch_end) {
++            bool capture = false;
++            for (size_t i = 0; i < plan.e.size(); ++i) {
++                const StepEntry& e = plan.e[i];
++                if (!e.produces_token || !e.req || !response_end_session(*e.req)) continue;
++                const Request& r = *e.req;
++                const int64_t output = (int64_t)r.output.size() + 1 + so.accepted[i];
++                const int64_t ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train;
++                const int64_t before = r.n_computed;
++                capture |= (so.eos[i] && !r.ignore_eos) || (r.max_tokens > 0 && output >= r.max_tokens) ||
++                           (ctx > 0 && (int64_t)r.prompt.size() + output >= ctx) ||
++                           (!e.is_prefill && sched_.response_end_grid(before, before + 1 + so.accepted[i]) > 0);
++            }
++            if (capture) ahead = nullptr;
++            else {
++                st = issue_ahead(&ahead);
++                if (st < 0) return fail_loop(st);
++            }
++        }
+         /* The step's sampler chain, verify op included, has returned: one line at the first
+          * coupled verify that actually completed. */
+         couple_verify_evidence(b->step);
+@@ -1897,6 +1928,7 @@
+         }
+         res.path = so.path.empty() ? nullptr : so.path.data();
+         st = sched_.commit(res);
++        if (const int rc = memory_fence_status(); rc < 0) return fail_loop(rc);
+         if (t_on) phase_mark(PH_COMMIT);
+         if (st < 0) { RAD_ERR("commit: %s", rad_strerror(st)); return fail_loop(st); }
+         /* The step has drained, so its counters are readable. A chunk that produced no row did not
+@@ -3627,6 +3659,17 @@
+      * without it, or the other way round. Zero with no vector loaded, and then every chain hashes
+      * exactly as it did before the feature existed. */
+     static_cast<PCBinding<PrefixCache>*>(pc_iface_.get())->salt_id = cvec_salt_;
++    RadDeviceProps response_props{};
++    response_end_enabled_ = cfg_.checkpoint_response_end && !ck_store_.disk_mode() &&
++        !ranks_[0]->kv.checkpoint_dtype() && !device_is_host() && meta_.arch_id &&
++        std::strcmp(meta_.arch_id, "qwen4exp") == 0 && draft_store_.enabled() &&
++        rad_dev_props(ranks_[0]->device, &response_props) == RAD_OK &&
++        std::strncmp(response_props.arch, "gfx12", 5) == 0;
++    if (response_end_enabled_) {
++        static_cast<PCBinding<PrefixCache>*>(pc_iface_.get())->response_end_capture_fn =
++            [this](uint64_t seq, int32_t slot, int64_t pos, int32_t rows, bool prefill,
++                   int64_t floor) { return capture_response_end(seq, slot, pos, rows, prefill, floor); };
++    }
+     /* The restore path, installed only when the tiers are on. The scheduler calls it before the
+      * admission lookup without knowing about tiers, so it is a callable rather than an include in
+      * core/sched.
+@@ -5088,6 +5131,101 @@
+     return any || (kv.has_window_snapshot() && kv.has_sequence(seq));
+ }
+ 
++/* Commit holds this verify intact while the scheduler selects its accepted
++ * prefix. Capture folds its records into a private slot. The normal next
++ * decode still owns the original anchor and the entire factor journal. */
++bool Engine::capture_response_end(uint64_t seq, int32_t slot, int64_t pos, int32_t rows,
++                                  bool prefill, int64_t draft_floor) {
++#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
++    if (!response_end_enabled_ || tree_ || !response_end_context_ || draft_floor < 0 ||
++        !block_drafting() || !draft_store_.enabled() || (!prefill && rows < 1)) return false;
++    auto& lead = ranks_[0]->kv;
++    if (!state_slots_of(seq, &ckpt_slots_) || lead.has_window_snapshot() ||
++        !lead.window_rows(seq, pos, &draft_rows_, nullptr, draft_floor)) return false;
++
++    bool saved = true;
++    for (const auto& rank : ranks_) {
++        if (ranks_.size() > 1 && rad_dev_set(rank->device) < 0) { saved = false; break; }
++        auto& kv = rank->kv;
++        const auto stream = rank->ctx.stream();
++        // Order this snapshot after the same stream's DFlash2 context and query.
++        // The query writes at and after its pending bonus, beyond this prefix.
++        const auto& groups = rank->program.kv_groups;
++        int32_t materialized = -1;
++        int64_t group_offset = 0;
++        for (size_t g = 0; !prefill && g < groups.size(); ++g) {
++            const auto& d = groups[g].decl;
++            const auto* p = kv.plan((int32_t)g);
++            if (!p || !p->stateful()) continue;
++            const int64_t offset = group_offset;
++            group_offset += p->bytes_per_state;
++            if (group_offset > kv.checkpoint_bytes()) { saved = false; break; }
++            if (p->kind == RAD_KV_CONV) {
++                const int64_t hist = d.conv_width - 1;
++                if (hist < 1 || rows - 1 + hist > p->conv_slots) { saved = false; break; }
++                continue;
++            }
++            // QSA raw index keys are position-addressed in a ratio+max_spec
++            // ring. All keys of the accepted unfinished block survive rejection.
++            if (p->name == "kv_qsa_tail") continue;
++            if (materialized >= 0 || p->name != "kv_gdn_state" || p->state_copies != 2 ||
++                d.dtype != RAD_F32 || d.state_dim[0] != 128 || d.state_dim[1] != 128 ||
++                p->layer_bytes_per_state() != d.n_head_kv * 128 * 128 * (int64_t)sizeof(float)) {
++                saved = false; break;
++            }
++            const int32_t st = ckpt_slots_[g];
++            auto* state = static_cast<float*>(kv.state_ptr((int32_t)g, 0, st));
++            const auto* factors = static_cast<const float*>(
++                kv.state_ptr((int32_t)g, 0, st + (int32_t)p->n_seq_states()));
++            auto* dest = static_cast<char*>(rad_dev_device_ptr(kv.checkpoint_ptr(slot)));
++            if (!dest || rad_response_end_gdn(state, factors, reinterpret_cast<float*>(dest + offset),
++                                              p->layer_stride(), (int)d.n_head_kv, (int)p->n_layers,
++                                              rows, stream) < 0) { saved = false; break; }
++            materialized = (int32_t)g;
++        }
++        if (!prefill && materialized < 0) saved = false;
++        if (saved) saved = kv.checkpoint_save(ckpt_slots_.data(), (int)ckpt_slots_.size(), slot,
++                                             stream, nullptr, nullptr, materialized) >= 0;
++        if (saved) saved = kv.copy_draft_window(slot, true, stream, draft_rows_) >= 0;
++        // A decline frees the slot too. Always drain issued transfers before
++        // touching host bytes or returning the slot to another writer.
++        if (const int rc = rad_stream_sync(stream); rc < 0) {
++            RAD_ERR("response checkpoint on rank %d could not fence its writes: %s",
++                    rank->index, rad_strerror(rc));
++            memory_fence_status_.store(rc, std::memory_order_release);
++            response_end_enabled_ = false;
++            saved = false;
++        }
++        if (!saved) break;
++
++        if (!prefill && rows > 1) {
++            char* group_bytes = static_cast<char*>(kv.checkpoint_ptr(slot));
++            for (size_t g = 0; g < groups.size(); ++g) {
++                const auto* p = kv.plan((int32_t)g);
++                if (!p || !p->stateful()) continue;
++                if (p->kind == RAD_KV_CONV) {
++                    // GDN conv and both PLE histories put the window ending at
++                    // accepted input k at offset k-1. A prefill reads offset 0.
++                    const auto& d = groups[g].decl;
++                    const int64_t elt = rad_dtype_bytes(d.dtype, 1);
++                    const int64_t pitch = p->conv_slots * elt;
++                    for (int64_t i = 0; i < p->bytes_per_state; i += pitch)
++                        std::memmove(group_bytes + i, group_bytes + i + (rows - 1) * elt,
++                                     (size_t)((d.conv_width - 1) * elt));
++                }
++                group_bytes += p->bytes_per_state;
++            }
++        }
++    }
++    if (ranks_.size() > 1 && rad_dev_set(ranks_[0]->device) < 0) saved = false;
++    lead.mark_draft_window(slot, saved);
++    return saved;
++#else
++    (void)seq; (void)slot; (void)pos; (void)rows; (void)prefill; (void)draft_floor;
++    return false;
++#endif
++}
++
+ /* ------------------------------------------------------------------ the HTTP frontend */
+ int Engine::cvec_acquire(const std::string& name, CvecSlots::Lease* out, std::string* err) {
+     if (!cvec_slots_) {
+diff --git a/core/engine.h b/core/engine.h
+--- a/core/engine.h
++++ b/core/engine.h
+@@ -806,6 +806,10 @@
+     std::vector<int32_t>          draft_rows_;
+     std::vector<int32_t>          ckpt_win_;    /* KVManager::window_rows, same reuse */
+     bool state_slots_of(uint64_t seq, std::vector<int32_t>* out) const;
++    bool capture_response_end(uint64_t seq, int32_t slot, int64_t pos, int32_t rows,
++                              bool prefill, int64_t draft_floor);
++    bool response_end_enabled_ = false;
++    bool response_end_context_ = false;  /* this step issued the DFlash2 context pass */
+ 
+     int  load_vocab();
+     int  build_vocab_view();
+diff --git a/core/engine_draft.cpp b/core/engine_draft.cpp
+--- a/core/engine_draft.cpp
++++ b/core/engine_draft.cpp
+@@ -1099,6 +1099,7 @@
+ }
+ 
+ int Engine::issue_block_drafter(int step, StepOut& so) {
++    response_end_context_ = false;
+     block_rows_ = 0;
+     if (!block_drafting()) return RAD_OK;
+ 
+@@ -1132,6 +1133,7 @@
+     if (cb) {
+         if (tree_) RAD_TRY(advance_all(ADV_CTXTREE, 0, false));
+         RAD_TRY(block_pass(cb, "context", step));
++        response_end_context_ = true;
+         if (draft_store_.enabled() && sched_.plan().phase != RAD_PHASE_DECODE) {
+             // The trunk was already saved on its original stream schedule. An aligned set of
+             // allocated pages alone cannot establish validity after an old, trunk-only disk hit.
+diff --git a/core/mem/kv.cpp b/core/mem/kv.cpp
+--- a/core/mem/kv.cpp
++++ b/core/mem/kv.cpp
+@@ -1671,7 +1671,8 @@
+ 
+ /* ------------------------------------------------------------------ adopt / fork */
+ 
+-int KVManager::adopt(uint64_t id, int32_t g, const std::vector<int32_t>& blocks, int64_t n_tokens) {
++int KVManager::adopt(uint64_t id, int32_t g, const std::vector<int32_t>& blocks, int64_t n_tokens,
++                     bool transfer_partial) {
+     Seq* s = find(id);
+     if (!s) return RAD_E_NOTFOUND;
+     const KVGroupPlan* p = plan(g);
+@@ -1680,16 +1681,18 @@
+      * entry knows (set_window), so blocks adopted from a prefix hit would sit at the wrong
+      * positions. Prefix publish is skipped for such a sequence; this is the backstop. */
+     if (s->win[(size_t)g].set) return RAD_E_STATE;
+-    /* Whole blocks only (see adopt in kv.h). */
+-    if (n_tokens % p->block_size != 0) return RAD_E_INVAL;
+-    if ((int64_t)blocks.size() != n_tokens / p->block_size) return RAD_E_INVAL;
++    if (n_tokens < 0 || (int64_t)blocks.size() != ceil_div(n_tokens, p->block_size))
++        return RAD_E_INVAL;
++    /* A response endpoint transfers the only owner of its writable final page before
++     * ensure() can grow the sequence. Ordinary prefix entries share whole pages only. */
++    if (n_tokens % p->block_size &&
++        (!transfer_partial || block_refcount(g, blocks.back()) != 1)) return RAD_E_INVAL;
+     if (!s->blocks[(size_t)g].empty()) return RAD_E_STATE;
+     if (s->n_tokens != 0 && s->n_tokens != n_tokens) return RAD_E_INVAL;
+ 
+-    for (int32_t b : blocks) {
+-        if (b < 0 || b >= p->n_blocks) return RAD_E_INVAL;
+-        add_ref((size_t)g, b);
+-    }
++    for (int32_t b : blocks)
++        if (block_refcount(g, b) <= 0) return RAD_E_INVAL;
++    for (int32_t b : blocks) add_ref((size_t)g, b);
+     s->blocks[(size_t)g] = blocks;
+     s->dirty_from[(size_t)g] = 0;
+     s->n_tokens = n_tokens;
+@@ -1842,7 +1845,7 @@
+  * only by this walk order. */
+ int KVManager::checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t ck_slot,
+                                bool save, RadStream s, const std::vector<int32_t>* win,
+-                               void* host_buf) {
++                               void* host_buf, int32_t materialized_group) {
+     /* The slot must be held in the shared store (rank 0 hands out ids, so followers check the
+      * store). A slot not in use is a lifetime fault in whoever handed out the id — except on a
+      * disk-mode restore where `host_buf` comes from an active RestoreHandle that already pinned
+@@ -1864,7 +1867,7 @@
+         RAD_ERR("checkpoint %s slot %d: the store has no address for it", dir, (int)ck_slot);
+         return RAD_E_INVAL;
+     }
+-    return checkpoint_copy_at(ck, state_slots, n_slots, ck_slot, save, s, win);
++    return checkpoint_copy_at(ck, state_slots, n_slots, ck_slot, save, s, win, materialized_group);
+ }
+ 
+ int KVManager::checkpoint_save_to(const int32_t* state_slots, int n_slots, void* slot_base,
+@@ -1998,7 +2001,7 @@
+ 
+ int KVManager::checkpoint_copy_at(char* ck, const int32_t* state_slots, int n_slots,
+                                   int32_t ck_slot, bool save, RadStream s,
+-                                  const std::vector<int32_t>* win) {
++                                  const std::vector<int32_t>* win, int32_t materialized_group) {
+     const char* dir = save ? "save into" : "restore from";
+     if (!state_slots || n_slots < (int)plans_.size()) {
+         RAD_ERR("checkpoint %s slot %d: %d state slot(s) named for %d group(s)", dir, (int)ck_slot,
+@@ -2033,6 +2036,10 @@
+                     "a rank", (int)ck_slot, (long long)checkpoint_bytes_);
+             return RAD_E_STATE;
+         }
++        if (save && (int32_t)g == materialized_group) {
++            off += cbytes * p.n_layers;
++            continue;
++        }
+         if (p.ck_dtype == p.dtype) {
+             if (nbytes > 0) {
+                 const int64_t lstride = p.layer_stride();
+@@ -2143,12 +2150,12 @@
+ }
+ 
+ int KVManager::checkpoint_save(const int32_t* slots, int n, int32_t ck, RadStream s,
+-                               const std::vector<int32_t>* win, void* host_buf) {
+-    return checkpoint_copy(slots, n, ck, /*save=*/true, s, win, host_buf);
++                               const std::vector<int32_t>* win, void* host_buf, int32_t materialized_group) {
++    return checkpoint_copy(slots, n, ck, /*save=*/true, s, win, host_buf, materialized_group);
+ }
+ int KVManager::checkpoint_restore(const int32_t* slots, int n, int32_t ck, RadStream s,
+                                   const std::vector<int32_t>* win, void* host_buf) {
+-    return checkpoint_copy(slots, n, ck, /*save=*/false, s, win, host_buf);
++    return checkpoint_copy(slots, n, ck, /*save=*/false, s, win, host_buf, -1);
+ }
+ 
+ void KVManager::ckpt_stage_layout(std::vector<int64_t>* off, std::vector<int64_t>* lb) const {
+@@ -2229,12 +2236,12 @@
+         if (!(ram_draft_floor >= 0 ? p.ram_draft_window() : p.win_snap)) continue;
+         const size_t row0 = out->size();
+         out->resize(row0 + (size_t)p.window_blocks, -1);
+-        if (p.zero || p.block_size <= 0 || pos % p.block_size != 0) {
++        if (p.zero || p.block_size <= 0 || (ram_draft_floor < 0 && pos % p.block_size != 0)) {
+             if (p.zero) continue;
+             if (bad_drafter) *bad_drafter = p.drafter;
+             return false;
+         }
+-        const int64_t lo = window_lo(p, pos), hi = pos / p.block_size;
++        const int64_t lo = window_lo(p, pos), hi = ceil_div(pos, p.block_size);
+         const int64_t first = s->first_block_pos[g] / p.block_size;
+         if (lo * p.block_size < ram_draft_floor || lo < first || hi - first > (int64_t)s->blocks[g].size()) {
+             if (bad_drafter) *bad_drafter = p.drafter;
+@@ -2256,15 +2263,15 @@
+         const KVGroupPlan& p = plans_[g];
+         if (!(ram_draft ? p.ram_draft_window() : p.win_snap)) continue;
+         if (!s->blocks[g].empty()) return RAD_E_STATE;
+-        if (pos % p.block_size != 0) return RAD_E_INVAL;
+-        const int64_t need = pos / p.block_size - window_lo(p, pos);
++        if (!ram_draft && pos % p.block_size != 0) return RAD_E_INVAL;
++        const int64_t need = ceil_div(pos, p.block_size) - window_lo(p, pos);
+         if (need > available_blocks((int32_t)g)) return RAD_E_FULL;
+         RAD_TRY(grow_for((int32_t)g, need));
+     }
+     for (size_t g = 0; g < plans_.size(); ++g) {
+         const KVGroupPlan& p = plans_[g];
+         if (!(ram_draft ? p.ram_draft_window() : p.win_snap)) continue;
+-        const int64_t lo = window_lo(p, pos), hi = pos / p.block_size;
++        const int64_t lo = window_lo(p, pos), hi = ceil_div(pos, p.block_size);
+         s->first_block_pos[g] = lo * p.block_size;
+         for (int64_t j = lo; j < hi; ++j) {
+             int32_t b = -1;
+diff --git a/core/mem/kv.h b/core/mem/kv.h
+--- a/core/mem/kv.h
++++ b/core/mem/kv.h
+@@ -384,7 +384,16 @@
+     /* Adopt blocks a prefix-cache hit found. `n_tokens` must be a whole multiple of the group's
+      * block size: a partial block is never shared, because the next token written into it would
+      * corrupt the cache entry. Bumps each block's refcount. */
+-    int  adopt(uint64_t seq, int32_t group, const std::vector<int32_t>& blocks, int64_t n_tokens);
++    int  adopt(uint64_t seq, int32_t group, const std::vector<int32_t>& blocks, int64_t n_tokens,
++               bool transfer_partial = false);
++    /* A response endpoint holds immutable source pages alongside the public prefix index.
++     * Keep this reference distinct from retain_block's public cache ownership mark. */
++    bool hold_response_page(int32_t g, int32_t b) {
++        if (block_refcount(g, b) <= 0) return false;
++        add_ref((size_t)g, b);
++        return true;
++    }
++    void release_response_page(int32_t g, int32_t b) { drop_block(g, b); }
+ 
+     /* The child shares every whole block of the parent and copies the partial one on first write
+      * (spec §7.3). A recurrent state cannot be shared, so the child gets its own slot and the
+@@ -670,9 +679,11 @@
+      * restore before the step that reads it. One pitched copy per stateful group, converting where
+      * the group is narrowed (checkpoint_dtype). RAD_E_INVAL on a bad slot or an unknown sequence.
+      * When `host_buf` is non-null (disk-backed staging), the rank reads/writes
+-     * `host_buf + ck_rank_off_` instead of `ck_store_->at(ck_slot)`. */
++     * `host_buf + ck_rank_off_` instead of `ck_store_->at(ck_slot)`. A response-end capture
++     * can materialize one state in that slot before the remaining groups are gathered. */
+     int checkpoint_save(const int32_t* state_slots, int n_slots, int32_t ck_slot, RadStream s,
+-                        const std::vector<int32_t>* win = nullptr, void* host_buf = nullptr);
++                        const std::vector<int32_t>* win = nullptr, void* host_buf = nullptr,
++                        int32_t materialized_group = -1);
+     int checkpoint_restore(const int32_t* state_slots, int n_slots, int32_t ck_slot, RadStream s,
+                            const std::vector<int32_t>* win = nullptr, void* host_buf = nullptr);
+     /* checkpoint_save into memory the store does not own: a handoff's parcel (core/mem/parcel.h),
+@@ -776,9 +787,10 @@
+     /* One traversal serving both checkpoint directions; see checkpoint_save. `ck` is this rank's
+      * shard of the slot; `ck_slot` only names it in messages (-1 for memory outside the store). */
+     int checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t ck_slot, bool save,
+-                        RadStream s, const std::vector<int32_t>* win, void* host_buf);
++                        RadStream s, const std::vector<int32_t>* win, void* host_buf, int32_t materialized_group);
+     int checkpoint_copy_at(char* ck, const int32_t* state_slots, int n_slots, int32_t ck_slot,
+-                           bool save, RadStream s, const std::vector<int32_t>* win);
++                           bool save, RadStream s, const std::vector<int32_t>* win,
++                           int32_t materialized_group = -1);
+ 
+     struct Seq {
+         uint64_t id = 0;
+diff --git a/core/mem/kvtier.cpp b/core/mem/kvtier.cpp
+--- a/core/mem/kvtier.cpp
++++ b/core/mem/kvtier.cpp
+@@ -73,6 +73,7 @@
+ void IdleTiers::reset() {
+     recs_.clear();
+     sessions_.clear();
++    response_ends_.clear();
+     roots_.clear();
+     host_lru_.clear();
+     wb_q_.clear();
+@@ -268,24 +269,27 @@
+      * If writes or evictions crossed the slices, publish no number from the mixed sample. */
+     constexpr size_t slice = 64;
+     int64_t saved = 0;
+-    size_t at = 0;
+-    while (at < probe.chain.size()) {
+-        mu_.lock_after_others();
+-        std::lock_guard guard_tier(mu_, std::adopt_lock);
+-        if (disk_revision_.load(std::memory_order_relaxed) != rev) return -1;
+-        const size_t end = std::min(probe.chain.size(), at + slice);
+-        for (; at < end; ++at) {
+-            const auto it = recs_.find(probe.chain[at]);
+-            if (it == recs_.end()) break;
+-            const Rec& r = it->second;
+-            const int64_t begin = (int64_t)at * probe.block_size;
+-            if (!r.on_disk || r.doomed || r.n_tok != probe.block_size ||
+-                std::memcmp(r.tok, probe.tokens.data() + begin, r.n_tok * sizeof(int32_t)) != 0) break;
+-            const int64_t pos = begin + probe.block_size;
+-            if ((probe.reuse_grid == 0 || pos % probe.reuse_grid == 0) &&
+-                (!probe.needs_checkpoint || r.disk_checkpoint == pos)) saved = pos;
++    for (const auto* candidate : { &probe.chain, &probe.response_chain }) {
++        const auto& chain = *candidate;
++        size_t at = 0;
++        while (at < chain.size()) {
++            mu_.lock_after_others();
++            std::lock_guard guard_tier(mu_, std::adopt_lock);
++            if (disk_revision_.load(std::memory_order_relaxed) != rev) return -1;
++            const size_t end = std::min(chain.size(), at + slice);
++            for (; at < end; ++at) {
++                const auto it = recs_.find(chain[at]);
++                if (it == recs_.end()) break;
++                const Rec& r = it->second;
++                const int64_t begin = (int64_t)at * probe.block_size;
++                if (!r.on_disk || r.doomed || r.n_tok != probe.block_size ||
++                    std::memcmp(r.tok, probe.tokens.data() + begin, r.n_tok * sizeof(int32_t)) != 0) break;
++                const int64_t pos = begin + probe.block_size;
++                if ((probe.reuse_grid == 0 || pos % probe.reuse_grid == 0) &&
++                    (!probe.needs_checkpoint || r.disk_checkpoint == pos)) saved = std::max(saved, pos);
++            }
++            if (at < end) break;  /* Disk coverage ends at the first absent or mismatched page. */
+         }
+-        if (at < end) break;  /* Disk coverage ends at the first absent or mismatched page. */
+     }
+     probe.revision = rev;
+     probe.saved_tokens = saved;
+@@ -935,6 +939,11 @@
+     if (chain.empty()) return;
+     std::lock_guard lk(mu_);
+ 
++    /* A long answer may publish its public prefill before its session-specific
++     * decoded checkpoints. Move the same id out of the former root's index. */
++    auto previous = sessions_.find(id);
++    if (previous != sessions_.end() && previous->second.chain.front() != chain.front()) drop_session(id);
++
+     /* A session is a leaf of the prefix trie. Each turn arrives under a new request id, so the
+      * candidates are the sessions sharing this root (at most kRootSessions):
+      *
+@@ -1082,6 +1091,19 @@
+     s.n_tokens = keep_tokens;
+ }
+ 
++void IdleTiers::note_response_end(SessionInfo row) {
++    std::lock_guard lk(mu_);
++    row.model = model_;
++    row.snapshots = 1;
++    row.snap_bytes = cfg_.ckpt_bytes;
++    response_ends_[row.id] = std::move(row);
++}
++
++void IdleTiers::drop_response_end(uint64_t id) {
++    std::lock_guard lk(mu_);
++    response_ends_.erase(id);
++}
++
+ std::vector<IdleTiers::SessionInfo> IdleTiers::sessions(Occupancy* occ) const {
+     /* One slice's hold on the lock (YieldingMutex). */
+     struct Slice {
+@@ -1159,6 +1181,28 @@
+         ++kept;
+     }
+     out.resize(kept);
++    std::vector<SessionInfo> ends;
++    {
++        Slice lk(mu_);
++        for (const auto& [id, row] : response_ends_) ends.push_back(row);
++    }
++    for (const auto& end : ends) {
++        const auto existing = std::find_if(out.begin(), out.end(),
++            [&](const SessionInfo& s) { return s.id == end.id && s.label == end.label; });
++        if (existing == out.end()) {
++            out.push_back(end);
++            continue;
++        }
++        existing->resume_tokens = std::max(existing->resume_tokens, end.resume_tokens);
++        existing->n_tokens = std::max(existing->n_tokens, end.n_tokens);
++        existing->bytes = std::max(existing->bytes, end.bytes);
++        existing->last_used_ns = std::max(existing->last_used_ns, end.last_used_ns);
++        existing->snapshots += end.snapshots;
++        existing->snap_bytes += end.snap_bytes;
++        // The live response pages include this row's whole published input, plus its partial tail.
++        existing->on_device = end.on_device;
++        existing->on_host = end.on_host;
++    }
+     std::sort(out.begin(), out.end(),
+               [](const SessionInfo& a, const SessionInfo& b) {
+                   return a.last_used_ns > b.last_used_ns;
+@@ -1166,7 +1210,7 @@
+     if (occ) {
+         Slice lk(mu_);
+         occ->host_bytes = arena_.used_slots() * cfg_.entry_bytes +
+-                          (int64_t)host_snaps.size() * cfg_.ckpt_bytes;
++                          (int64_t)(host_snaps.size() + ends.size()) * cfg_.ckpt_bytes;
+         /* Block arena plus snapshot store, the same scope as `host_bytes`. */
+         occ->host_cap_bytes = (host_on() ? cfg_.host_cap_bytes : 0) +
+                               cfg_.ckpt_slots * cfg_.ckpt_bytes;
+diff --git a/core/mem/kvtier.h b/core/mem/kvtier.h
+--- a/core/mem/kvtier.h
++++ b/core/mem/kvtier.h
+@@ -310,6 +310,10 @@
+     void note_session(uint64_t id, const std::vector<BlockHash>& chain, int64_t n_tokens,
+                       uint64_t now_ns, const std::string& label = std::string(),
+                       int32_t lora_slot = -1);
++    // A saved response can end in a private partial page, outside the journal's block index.
++    void note_response_end(SessionInfo row);
++    void drop_response_end(uint64_t id);
++
+     void set_model(const std::string& m) { model_ = m; }
+     /* Newest activity first, tier histograms recomputed from the records. The walk takes the lock
+      * in slices and yields between them (YieldingMutex), so rows may describe moments a few
+@@ -516,6 +520,7 @@
+      * block goes (forget(), or a drop here via drop_rooted) its rows go too; this keeps the table
+      * bounded. Sessions sharing a system prompt share a root, hence a list. */
+     std::unordered_map<BlockHash, std::vector<uint64_t>, BlockHashHash> roots_;
++    std::unordered_map<uint64_t, SessionInfo> response_ends_;
+     std::string model_;
+     std::function<void(const BlockHash&)> on_drop_;
+     DiskTier* disk_ = nullptr;
+diff --git a/core/mem/prefix.cpp b/core/mem/prefix.cpp
+--- a/core/mem/prefix.cpp
++++ b/core/mem/prefix.cpp
+@@ -213,8 +213,11 @@
+ /* ------------------------------------------------------------------ configure */
+ 
+ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_interval, bool exact_pages) {
++    while (!response_ends_.empty()) drop_response_end(response_ends_.begin());
++    while (!response_restores_.empty()) release_response_restore(response_restores_.begin()->first);
+     kv_ = kv;
+     exact_pages_ = false;
++    track_response_pages_ = cfg.checkpoint_response_end;
+     refresh_draft_tail_ = cfg.checkpoint_draft_window_ram && cfg.draft_fixed_greedy;
+     exact_ckpts_.clear();
+     claimed_roots_.clear();
+@@ -352,6 +355,156 @@
+ 
+ std::string PrefixCache::report() const { return report_; }
+ 
++/* A live answer is a separate continuation contract. Its source pages and recurrent
++ * state came from one actual sequence. Never put decoded state in the ordinary
++ * content-addressed prefill index, even for a token-identical prefix. */
++void PrefixCache::release_response_resources(const ResponseEnd& end) {
++    for (size_t g = 0; g < end.pages.size(); ++g)
++        for (int32_t page : end.pages[g]) kv_->release_response_page(groups_[g], page);
++    if (end.slot >= 0) kv_->free_checkpoint(end.slot);
++}
++
++void PrefixCache::drop_response_end(std::list<ResponseEnd>::iterator it) {
++    if (tiers_) tiers_->drop_response_end(it->request);
++    release_response_resources(*it);
++    response_ends_.erase(it);
++    changed();
++}
++
++bool PrefixCache::save_response_end(const Request& r, const std::vector<MMContentKey>& media,
++                                    int64_t pos, int32_t verify_rows, bool prefill,
++                                    int64_t draft_floor, const ResponseCapture& capture) {
++    if (!enabled_ || !has_linear_ || !capture || pos <= 0 || pos > kv_->seq_tokens(r.id) ||
++        pos > (int64_t)(r.prompt.size() + r.output.size()) || groups_.empty()) return false;
++
++    /* Leave at least half the store to interval checkpoints. An endpoint being
++     * restored remains one of the occupied slots until its first step commits. */
++    const int64_t limit = kv_->checkpoint_slots() / 2 - (int64_t)response_restores_.size();
++    if (limit <= 0) return false;
++    auto victim = std::find_if(response_ends_.begin(), response_ends_.end(),
++        [&](const ResponseEnd& e) { return e.label == r.session_label; });
++    if (victim == response_ends_.end() && (int64_t)response_ends_.size() >= limit)
++        victim = response_ends_.begin();
++
++    /* The ordinary allocator uses a free slot, retention, then an evictable LRU
++     * snapshot. Keep every previous endpoint live until the replacement is complete. */
++    int32_t slot = -1;
++    if (alloc_ck_slot(pos, r.id, &slot) < 0) return false;
++    if (!capture(r.id, slot, pos, verify_rows, prefill, draft_floor) || !kv_->has_draft_window(slot)) {
++        kv_->free_checkpoint(slot);
++        return false;
++    }
++
++    std::list<ResponseEnd> pending(1);
++    auto it = pending.begin();
++    it->request = r.id;
++    it->label = r.session_label;
++    it->used_ns = rad_mono_ns();
++    it->slot = slot;
++    const size_t prompt = std::min((size_t)pos, r.prompt.size());
++    it->tokens.reserve(pos);
++    it->tokens.assign(r.prompt.begin(), r.prompt.begin() + prompt);
++    it->tokens.insert(it->tokens.end(), r.output.begin(), r.output.begin() + (pos - prompt));
++    for (const auto& m : media) if (m.tok_begin < pos) it->media.push_back(m);
++    it->pages.resize(groups_.size());
++    for (size_t i = 0; i < groups_.size(); ++i) {
++        const int32_t g = groups_[i];
++        const auto& pages = kv_->block_table(r.id, g);
++        const auto bs = kv_->plan(g)->block_size;
++        const size_t need = (size_t)((pos + bs - 1) / bs);
++        if (kv_->first_block_pos(r.id, g) != 0 || pages.size() < need) {
++            release_response_resources(*it);
++            return false;
++        }
++        it->pages[i].reserve(need);
++        for (size_t j = 0; j < need; ++j) {
++            if (!kv_->hold_response_page(g, pages[j])) { release_response_resources(*it); return false; }
++            it->pages[i].push_back(pages[j]);
++        }
++    }
++    if (victim != response_ends_.end()) drop_response_end(victim);
++    response_ends_.splice(response_ends_.end(), pending, it);
++    if (tiers_) {
++        IdleTiers::SessionInfo row;
++        row.id = r.id;
++        row.label = r.session_label;
++        row.first_seen_ns = row.last_used_ns = it->used_ns;
++        row.n_tokens = row.resume_tokens = pos;
++        bool streamed = false;
++        for (size_t i = 0; i < groups_.size(); ++i) {
++            const auto* plan = kv_->plan(groups_[i]);
++            row.bytes += (int64_t)it->pages[i].size() * plan->bytes_per_block;
++            streamed |= plan->streamed();
++        }
++        const int64_t blocks = (pos + block_size_ - 1) / block_size_;
++        (streamed ? row.on_host : row.on_device) = blocks;
++        tiers_->note_response_end(std::move(row));
++    }
++    changed();
++    return true;
++}
++
++int64_t PrefixCache::response_end_tokens(const std::string& label, uint64_t origin) const {
++    for (const auto& e : response_ends_) if (e.label == label && e.request == origin) return e.tokens.size();
++    return 0;
++}
++
++int64_t PrefixCache::preview_response_end(const std::string& label, const std::vector<int32_t>& tokens,
++                                         bool* host_mirror) const {
++    for (const auto& e : response_ends_) {
++        if (e.label != label || !e.media.empty() || e.tokens.size() >= tokens.size()) continue;
++        if (!std::equal(e.tokens.begin(), e.tokens.end(), tokens.begin())) continue;
++        if (host_mirror) *host_mirror = std::any_of(groups_.begin(), groups_.end(),
++            [&](int32_t g) { return kv_->plan(g)->streamed(); });
++        return e.tokens.size();
++    }
++    return 0;
++}
++
++CacheHit PrefixCache::take_response_end(const Request& r, const std::vector<MMContentKey>& media) {
++    CacheHit hit;
++    const auto it = std::find_if(response_ends_.begin(), response_ends_.end(),
++                                 [&](const ResponseEnd& e) { return e.label == r.session_label; });
++    if (it == response_ends_.end()) return hit;
++    const auto pos = it->tokens.size();
++    if (pos >= r.prompt.size() || !std::equal(it->tokens.begin(), it->tokens.end(), r.prompt.begin()) ||
++        !kv_->has_draft_window(it->slot) || response_restores_.contains(r.id)) return hit;
++    size_t k = 0;
++    for (const auto& m : media) {
++        if (m.tok_begin >= (int64_t)pos) continue;
++        if (k == it->media.size()) return hit;
++        const auto& prev = it->media[k++];
++        if (prev.tok_begin != m.tok_begin || prev.tok_end != m.tok_end || prev.hash != m.hash) return hit;
++    }
++    if (k != it->media.size()) return hit;
++
++    /* Transfer the sole writable tail, holding every page until all groups succeed.
++     * A failed attempt keeps the immutable endpoint and releases any staged references. */
++    for (size_t i = 0; i < groups_.size(); ++i)
++        if (kv_->adopt(r.id, groups_[i], it->pages[i], pos, true) < 0) {
++            kv_->preempt(r.id);
++            return hit;
++        }
++    if (kv_->seed_window(r.id, pos, true) < 0) {
++        kv_->preempt(r.id);
++        return hit;
++    }
++    if (!it->page_keys.empty()) admission_pages_[r.id] = std::move(it->page_keys);
++    hit.n_attn_tokens = hit.n_linear_tokens = (int32_t)pos;
++    hit.checkpoint_slot = it->slot;
++    response_restores_[r.id] = it->slot;
++    it->slot = -1;
++    drop_response_end(it);
++    return hit;
++}
++
++void PrefixCache::release_response_restore(uint64_t request) {
++    auto it = response_restores_.find(request);
++    if (it == response_restores_.end()) return;
++    kv_->free_checkpoint(it->second);
++    response_restores_.erase(it);
++}
++
+ /* ------------------------------------------------------------------ full attention */
+ 
+ std::vector<BlockHash> PrefixCache::chain_all(const std::vector<int32_t>& tokens,
+@@ -570,14 +723,15 @@
+     return hit;
+ }
+ 
+-PrefixPreview PrefixCache::preview(const std::vector<int32_t>& tokens, int64_t reuse_grid) const {
++PrefixPreview PrefixCache::preview(const std::vector<int32_t>& tokens, int64_t reuse_grid,
++                                  const std::vector<MMContentKey>& mm) const {
+     PrefixPreview result;
+     result.revision = preview_revision();
+     if (!enabled_ || tokens.empty() || block_size_ <= 0) return result;
+ 
+     /* As in lookup() and disk_fetch_plan(), keep a token for computing the next logit. */
+     const int64_t n_full = ((int64_t)tokens.size() - 1) / block_size_;
+-    const std::vector<BlockHash> hs = chain_all(tokens, {}, n_full);
++    const std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+     const auto copies = tiers_ ? tiers_->off_device_copies(hs.data(), n_full)
+                                : std::vector<IdleTiers::CacheCopies>();
+     const bool uses_host_mirror = std::any_of(groups_.begin(), groups_.end(), [this](int32_t g) {
+@@ -627,12 +781,14 @@
+ }
+ 
+ std::shared_ptr<DiskPrefixProbe> PrefixCache::disk_prefix_probe(const std::vector<int32_t>& tokens,
+-        const std::vector<MMContentKey>& mm, int64_t reuse_grid) const {
++        const std::vector<MMContentKey>& mm, int64_t reuse_grid,
++        const std::vector<MMContentKey>* response_scope) const {
+     auto probe = std::make_shared<DiskPrefixProbe>();
+     if (!disk_ || !enabled_ || tokens.empty() || block_size_ <= 0) return probe;
+     /* The last token still has to be evaluated for its next-token logits. */
+     const int64_t n = ((int64_t)tokens.size() - 1) / block_size_;
+     probe->chain = chain_all(tokens, mm, n);
++    if (response_scope) probe->response_chain = chain_all(tokens, *response_scope, n);
+     probe->tokens.assign(tokens.begin(), tokens.begin() + n * block_size_);
+     probe->block_size = block_size_;
+     probe->reuse_grid = reuse_grid;
+@@ -793,6 +949,15 @@
+                 c->second.writer = 0;
+         }
+     }
++    if (track_response_pages_ && exact_pages_ && DiskTier::persistent_session_label(label)) {
++        /* The namespace changes which token history may find a checkpoint, not the
++         * identity of immutable pages inherited from that exact computation. insert()
++         * checks each physical page id again before reusing a key. */
++        auto end = std::find_if(response_ends_.begin(), response_ends_.end(),
++            [&](const ResponseEnd& e) { return e.request == session; });
++        if (end != response_ends_.end()) end->page_keys = hs;
++        else admission_pages_[session] = hs;
++    }
+     take_over(session, hs, n_full * block_size_);
+     if (disk_) {
+         queue_disk_ckpts(session, hs, label);
+@@ -1158,6 +1323,19 @@
+ }
+ 
+ int64_t PrefixCache::evict_lru(int64_t n) {
++    int64_t done = evict_unshared_entries(n);
++    while (done < n && !response_ends_.empty()) {
++        /* Release one chat at a time. Its private pages may pay for the whole
++         * request; its shared ones are now candidates on the ordinary LRU. */
++        const auto before = kv_->held_blocks(groups_.front());
++        drop_response_end(response_ends_.begin());
++        done += (before - kv_->held_blocks(groups_.front())) / per_.front();
++        if (done < n) done += evict_unshared_entries(n - done);
++    }
++    return done;
++}
++
++int64_t PrefixCache::evict_unshared_entries(int64_t n) {
+     int64_t done = 0;
+     /* One pass over the list as it was on entry. An entry a live sequence also holds is in use:
+      * it moves to the back, stamped, so the list stays in clock order and the next call does not
+@@ -1346,6 +1524,7 @@
+ }
+ 
+ void PrefixCache::clear() {
++    while (!response_ends_.empty()) drop_response_end(response_ends_.begin());
+     /* Everything goes from the disk too, as one RESET rather than a FREE an entry. */
+     if (disk_) {
+         disk_->reset();
+@@ -1388,6 +1567,9 @@
+ }
+ 
+ int64_t PrefixCache::drop_vram() {
++    /* A private endpoint holds physical page IDs outside the host-tier entry index.
++     * Release those pages before park discards their device backing. */
++    while (!response_ends_.empty()) drop_response_end(response_ends_.begin());
+     if (!tiers_ || !tiers_->host_on() || !demotable_) {
+         const int64_t n = size();
+         clear();
+@@ -1663,6 +1845,17 @@
+     return RAD_OK;
+ }
+ 
++void PrefixCache::abort_response_grid(const BlockHash& semantic, uint64_t writer) {
++    auto mapped = exact_ckpts_.find(semantic);
++    if (mapped == exact_ckpts_.end()) return;
++    const auto key = mapped->second;
++    auto ck = ck_by_prefix_.find(key);
++    if (ck == ck_by_prefix_.end() || ck->second.valid || ck->second.writer != writer) return;
++    std::erase(reserved_, key);
++    retire_ckpt(ck);
++    unindex_ckpt(writer, key);
++}
++
+ void PrefixCache::commit_checkpoint(const BlockHash& semantic, uint64_t writer) {
+     const auto mapped = exact_ckpts_.find(semantic);
+     const BlockHash prefix = mapped == exact_ckpts_.end() ? semantic : mapped->second;
+@@ -1755,6 +1948,14 @@
+     }
+ }
+ 
++void PrefixCache::end_response_scope(uint64_t request) {
++    /* The new root cannot claim the old root's canonical writer privileges.
++     * Its actual shared pages remain reachable through the existing keys. */
++    auto source = admission_pages_.extract(request);
++    release(request);
++    if (source) admission_pages_.insert(std::move(source));
++}
++
+ void PrefixCache::release(uint64_t req) {
+     admission_pages_.erase(req);
+     canonical_writers_.erase(req);
+@@ -1784,6 +1985,8 @@
+ int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
+     if (!enabled_ || ttl_ns == 0 || now_ns <= ttl_ns) return 0;
+     const uint64_t cutoff = now_ns - ttl_ns;
++    while (!response_ends_.empty() && response_ends_.front().used_ns < cutoff)
++        drop_response_end(response_ends_.begin());
+     int64_t n = 0;
+ 
+     /* ---- in VRAM: the LRU is in clock order, so stop at the first entry kept. A block a running
+@@ -1854,7 +2057,18 @@
+ 
+     std::vector<IdleTiers::SessionChain> rows;
+     tiers_->find_sessions(label, id, &rows);
+-    if (rows.empty()) return RAD_E_NOTFOUND;
++    bool has_end = false;
++    for (auto it = response_ends_.begin(); it != response_ends_.end();) {
++        auto cur = it++;
++        if ((id && cur->request == id) || (!label.empty() && cur->label == label)) {
++            has_end = true;
++            if ((int64_t)cur->tokens.size() > keep_tokens) {
++                drop_response_end(cur);
++                ++out->snapshots;
++            }
++        }
++    }
++    if (rows.empty()) return has_end ? RAD_OK : RAD_E_NOTFOUND;
+     std::vector<uint64_t> ids;
+     for (const IdleTiers::SessionChain& r : rows) ids.push_back(r.id);
+ 
+diff --git a/core/mem/prefix.h b/core/mem/prefix.h
+--- a/core/mem/prefix.h
++++ b/core/mem/prefix.h
+@@ -47,6 +47,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cstdint>
++#include <functional>
+ #include <list>
+ #include <map>
+ #include <memory>
+@@ -117,7 +118,7 @@
+ /* The immutable lookup key for one submitted prompt, with its last verified disk measurement.
+  * Constructed on the request thread and read only by dashboard observers. */
+ struct DiskPrefixProbe {
+-    std::vector<BlockHash> chain;
++    std::vector<BlockHash> chain, response_chain;
+     std::vector<int32_t> tokens;
+     int64_t block_size = 0, reuse_grid = 0;
+     bool needs_checkpoint = false;
+@@ -270,6 +271,7 @@
+      * make reserve_checkpoint refuse every checkpoint and lookups search the wrong stride. */
+     int configure(const Config& cfg, KVManager* kv, int64_t checkpoint_interval, bool exact_pages = false);
+     bool enabled() const { return enabled_; }
++    bool exact_pages() const { return exact_pages_; }
+     /* Tokens one entry covers: the lcm of the cached groups' block sizes. Hits, publishes and
+      * checkpoint keys are whole entries. */
+     int64_t block_size() const { return block_size_; }
+@@ -309,11 +311,25 @@
+                     std::vector<std::vector<int32_t>>* blocks_out = nullptr,
+                     const HitCap* cap = nullptr, uint64_t session = 0) const;
+ 
++    using ResponseCapture = std::function<bool(uint64_t, int32_t, int64_t, int32_t, bool, int64_t)>;
++    bool save_response_end(const Request& r, const std::vector<MMContentKey>& media, int64_t pos,
++                           int32_t verify_rows, bool prefill, int64_t draft_floor,
++                           const ResponseCapture& capture);
++    CacheHit take_response_end(const Request& r, const std::vector<MMContentKey>& media);
++    void release_response_restore(uint64_t request);
++    void end_response_scope(uint64_t request);
++    void abort_response_grid(const BlockHash& semantic, uint64_t writer);
++    int64_t response_end_tokens(const std::string& label, uint64_t origin) const;
++    int64_t preview_response_end(const std::string& label, const std::vector<int32_t>& tokens,
++                                 bool* host_mirror = nullptr) const;
++
+     /* Inspect the text-only base model's indexed prefix, with no touches or tier transfers. */
+-    PrefixPreview preview(const std::vector<int32_t>& tokens, int64_t reuse_grid = 0) const;
++    PrefixPreview preview(const std::vector<int32_t>& tokens, int64_t reuse_grid = 0,
++                          const std::vector<MMContentKey>& mm = {}) const;
+     uint64_t preview_revision() const;
+     std::shared_ptr<DiskPrefixProbe> disk_prefix_probe(const std::vector<int32_t>& tokens,
+-        const std::vector<MMContentKey>& mm, int64_t reuse_grid) const;
++        const std::vector<MMContentKey>& mm, int64_t reuse_grid,
++        const std::vector<MMContentKey>* response_scope = nullptr) const;
+ 
+     /* Publish the whole entries a sequence just filled. `blocks[i]` is the block table of
+      * cached_groups()[i]. Takes a KV reference on every newly indexed block. */
+@@ -685,6 +701,21 @@
+                                      int64_t* skipped_checkpoint = nullptr) const;
+     bool page_chain(BlockHash tip, size_t count, std::vector<BlockHash>* out, bool legacy = false) const;
+     BlockHash new_page();
++    struct ResponseEnd {
++        std::string label;
++        uint64_t request, used_ns;
++        int32_t slot = -1;
++        std::vector<int32_t> tokens;
++        std::vector<MMContentKey> media;
++        std::vector<std::vector<int32_t>> pages;
++        std::vector<BlockHash> page_keys;   /* the published chain for these actual source pages */
++    };
++    bool track_response_pages_ = false;
++    std::list<ResponseEnd> response_ends_;   /* newest last, bounded by the checkpoint pool */
++    std::unordered_map<uint64_t, int32_t> response_restores_;  /* slot until its first step commits */
++    void release_response_resources(const ResponseEnd& end);
++    void drop_response_end(std::list<ResponseEnd>::iterator it);
++    int64_t evict_unshared_entries(int64_t n);
+     bool exact_pages_ = false;
+     bool refresh_draft_tail_ = false;
+     /* Only the first independent writer at a previously unused root can use the old
+diff --git a/core/mem/response_end.hip b/core/mem/response_end.hip
+new file mode 100644
+--- /dev/null
++++ b/core/mem/response_end.hip
+@@ -0,0 +1,65 @@
++/* Materialize a prefix of a Qwen4 gfx12 verify into the checkpoint's packed
++ * device-mapped host storage. The running sequence retains its original
++ * anchor and factors for the next verify, including when the cut is interior. */
++#include <hip/hip_runtime.h>
++#include "rad_gdn_anchor.h"
++
++namespace {
++
++struct EndAnchor {
++    const float* state;
++    float* checkpoint;
++    const float* factors;
++    int64_t stride;   // layer stride in float elements
++    int rows;
++    int record;
++};
++
++// Use an ordinary stream-ordered packet. The capture consumes completed verify
++// state and is synchronised before publication, outside the forward graph.
++__global__ __launch_bounds__(256) void response_end_gdn(EndAnchor a) {
++    constexpr int dim = 128, half = 64;
++    const int row = threadIdx.x / 2, col = (threadIdx.x % 2) * half;
++    const int group = row / 32;
++    const int64_t head = blockIdx.y * a.stride + blockIdx.x * dim * dim;
++    const float* state = a.state + head + row * dim + col;
++    const int64_t packed = ((int64_t)blockIdx.y * gridDim.x + blockIdx.x) * dim * dim;
++    float* checkpoint = a.checkpoint + packed + row * dim + col;
++    float h[half];
++#pragma unroll
++    for (int j = 0; j < half; ++j) h[j] = state[j];
++
++    // Same lane pairing, exponent and dot-product ordering as the replay in
++    // libr4d/r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip.
++    for (int t = 0; t < a.rows; ++t) {
++        const float* f = a.factors + head + t * a.record;
++        const float* k = f + group * dim + col;
++        const float decay = __expf(f[5 * dim + 2 * group]);
++        const float beta = f[5 * dim + 2 * group + 1];
++        float dot = 0.0f;
++#pragma unroll
++        for (int j = 0; j < half; ++j) {
++            h[j] *= decay;
++            dot += h[j] * k[j];
++        }
++        dot += __shfl_xor(dot, 1);
++        const float update = (f[4 * dim + row] - dot) * beta;
++#pragma unroll
++        for (int j = 0; j < half; ++j) h[j] += update * k[j];
++    }
++#pragma unroll
++    for (int j = 0; j < half; ++j) checkpoint[j] = h[j];
++}
++
++}  // namespace
++
++extern "C" int rad_response_end_gdn(const float* state, const float* factors, float* checkpoint,
++                                     int64_t layer_stride, int heads, int layers, int rows, void* stream) {
++    if (!state || !factors || !checkpoint || heads < 1 || layers < 1 ||
++        rows < 1 || rows > rad_gdn_anchor_tmax(128, 128)) return -1;
++    const EndAnchor a{state, checkpoint, factors, layer_stride / (int64_t)sizeof(float), rows,
++                      (int)rad_gdn_anchor_fstr(128, 128)};
++    const dim3 grid((unsigned)heads, (unsigned)layers);
++    hipLaunchKernelGGL(response_end_gdn, grid, dim3(256), 0, (hipStream_t)stream, a);
++    return hipGetLastError() == hipSuccess ? 0 : -1;
++}
+diff --git a/core/rad_core.h b/core/rad_core.h
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -918,6 +918,9 @@
+     std::string          session_label;
+     bool                 chat_scheduling = false;
+     bool                 chat_tool_candidate = false;
++    /* Initial state inherited from decoding the previous answer. Its descendants can
++     * continue this session; they cannot populate the ordinary cold-prefill index. */
++    bool                 response_end_lineage = false;
+ 
+     /* Disaggregated prefill (docs/DISAGG.md): a prompt computed by one engine and generated from
+      * by another engine of the same model, the KV crossing in a parcel (core/mem/parcel.h).
+@@ -1221,6 +1224,7 @@
+      * default. Needs the prefix cache and --checkpoint-interval > 0. */
+     bool    checkpoint_draft_window = false;
+     bool    checkpoint_draft_window_ram = false;
++    bool    checkpoint_response_end = false;     /* Retain the accepted end of a completed chat in RAM. */
+     /* geometric-backoff | tip-only | keep-all. §19.1 records the default as unmeasured;
+      * core/mem/prefix.h ships the two extremes so they can be compared. */
+     std::string checkpoint_policy = "geometric-backoff";
+diff --git a/core/sched/mem_iface.h b/core/sched/mem_iface.h
+--- a/core/sched/mem_iface.h
++++ b/core/sched/mem_iface.h
+@@ -17,6 +17,7 @@
+ #include "rad_core.h"
+ #include "mm/processor.h"
+ #include "sched/metrics_common.h"
++#include "sched/chat_scheduling.h"
+ 
+ #include <optional>
+ #include <vector>
+@@ -197,6 +198,14 @@
+  * the whole chain only, left it on the host. */
+ enum class RestoreResult : uint8_t { Whole, Cut, Declined };
+ 
++/* chat_scheduling is granted by the server only to an operator's single-choice
++ * OpenAI chat. Compaction has its own label even though scheduling links its owner. */
++inline bool response_end_session(const Request& r) {
++    return r.chat_scheduling && r.session_label.starts_with("coherence-") &&
++           !coherence_chat_id(r.session_label).empty() && !r.lora_uid && !r.cvec_salt &&
++           !r.embed && !r.score && !r.token_scores;
++}
++
+ struct IPrefixCache {
+     virtual ~IPrefixCache() = default;
+ 
+@@ -233,11 +242,20 @@
+         *off_device = 0;
+         return lookup(r, nullptr, nullptr);
+     }
+-    virtual int preview(const std::vector<int32_t>&, PrefixPreview*, int64_t) const {
++    virtual int preview(const std::vector<int32_t>&, PrefixPreview*, int64_t,
++                        const std::string& = {}) const {
+         return RAD_E_UNSUPPORTED;
+     }
+     virtual uint64_t preview_revision() const { return 0; }
+-    virtual std::shared_ptr<DiskPrefixProbe> disk_prefix_probe(const Request&, int64_t) const {
++    virtual bool prefer_response_scope(const Request&) const { return false; }
++    virtual bool supports_response_capture() const { return false; }
++    virtual void end_scope(const Request&) {}
++    virtual bool save_response_grid(const Request&, int64_t, int32_t, int64_t) { return false; }
++    virtual CacheHit take_response_end(const Request&) { return {}; }
++    virtual bool save_response_end(const Request&, int64_t, int32_t, bool, int64_t) { return false; }
++    virtual void release_response_restore(uint64_t) {}
++    virtual int64_t preview_response_end(const std::string&, const std::vector<int32_t>&, bool*) const { return 0; }
++    virtual std::shared_ptr<DiskPrefixProbe> disk_prefix_probe(const Request&, int64_t, bool) const {
+         return {};
+     }
+     virtual const std::vector<int32_t>& cached_groups() const = 0;
+@@ -547,8 +565,22 @@
+ /* Content keys for a request's media runs. Placeholder ids are identical for every picture, so
+  * the prefix cache also hashes each run's item content key (core/mm, over the processed patches)
+  * and segment: the same picture at the same place hits, two pictures never alias. */
++/* Place the complete saved-chat identity in the first block's hash. Chaining
++ * carries it through the remaining blocks and existing durable checkpoint keys. */
++inline void response_scope_key(const std::string& label, std::vector<MMContentKey>* keys) {
++    const auto id = coherence_chat_id(label);
++    if (id.size() != 64 || !label.starts_with("coherence-")) return;
++    keys->push_back({0, 1, UINT64_C(0x72657370656e6431)});  /* response-end v1 */
++    for (size_t first = 0; first < id.size(); first += 16) {
++        uint64_t word = 0;
++        for (const char c : id.substr(first, 16))
++            word = (word << 4) | (uint64_t)(c <= '9' ? c - '0' : c - 'a' + 10);
++        keys->push_back({0, 1, word});
++    }
++}
++
+ inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
+-                       uint64_t control_vector_salt = 0) {
++                       uint64_t control_vector_salt = 0, bool response_scope = true) {
+     out->clear();
+     /* The runtime LoRA adapter is part of every block's key: KV written under an adapter is not
+      * the base's. It enters the chain as one span over the whole sequence, keyed by the adapter's
+@@ -576,7 +608,10 @@
+         k.hash = control_vector_salt ^ 0x43455643ull;   /* "CVEC" */
+         out->push_back(k);
+     }
+-    if (!r.media) return;
++    if (!r.media) {
++        if (response_scope && r.response_end_lineage) response_scope_key(r.session_label, out);
++        return;
++    }
+     const mm::PromptMedia& pm = *r.media;
+     for (const mm::RopeLayout::Run& run : pm.rope.runs) {
+         const mm::Item& it = *pm.items[(size_t)run.item].item;
+@@ -587,6 +622,7 @@
+                  ((uint64_t)(uint32_t)run.row0 * 0xc2b2ae3d27d4eb4full);
+         out->push_back(k);
+     }
++    if (response_scope && r.response_end_lineage) response_scope_key(r.session_label, out);
+ }
+ 
+ template <class PC>
+@@ -608,15 +644,70 @@
+         /* r.id: the admission takes its conversation's snapshots over. */
+         return m->lookup(r.prompt, mm_, out, cap, r.id);
+     }
+-    int preview(const std::vector<int32_t>& tokens, PrefixPreview* out, int64_t reuse_grid) const override {
++    int preview(const std::vector<int32_t>& tokens, PrefixPreview* out, int64_t reuse_grid,
++                const std::string& label = {}) const override {
+         if (!m->enabled()) return RAD_E_UNSUPPORTED;
+         *out = m->preview(tokens, reuse_grid);
++        std::vector<MMContentKey> scope;
++        response_scope_key(label, &scope);
++        if (!scope.empty()) {
++            const auto other = m->preview(tokens, reuse_grid, scope);
++            if (other.memory_matched_tokens > out->memory_matched_tokens) {
++                out->memory_matched_tokens = other.memory_matched_tokens;
++                out->vram_tokens = other.vram_tokens;
++                out->ram_tokens = other.ram_tokens;
++            }
++            out->disk_saved_tokens = std::max(out->disk_saved_tokens, other.disk_saved_tokens);
++            out->matched_tokens = std::max(out->matched_tokens, other.matched_tokens);
++        }
+         return RAD_OK;
+     }
+     uint64_t preview_revision() const override { return m->preview_revision(); }
+-    std::shared_ptr<DiskPrefixProbe> disk_prefix_probe(const Request& r, int64_t reuse_grid) const override {
++    PrefixCache::ResponseCapture response_end_capture_fn;
++    bool supports_response_capture() const override { return (bool)response_end_capture_fn; }
++    void end_scope(const Request& r) override { m->end_response_scope(r.id); }
++    bool save_response_grid(const Request& r, int64_t pos, int32_t rows, int64_t floor) override {
++        if (!r.response_end_lineage || !m->exact_pages() || !response_end_capture_fn) return false;
++        int32_t slot = -1;
++        if (reserve_checkpoint(r, pos, &slot) < 0 || slot < 0) return false;
++        if (!response_end_capture_fn(r.id, slot, pos, rows, false, floor)) {
++            m->abort_response_grid(prefix_hash(r, pos), r.id);
++            return false;
++        }
++        commit_checkpoint(r, pos);
++        return true;
++    }
++    bool prefer_response_scope(const Request& r) const override {
++        media_keys(r, &mm_, salt_id, false);
++        const auto public_mm = mm_;
++        response_scope_key(r.session_label, &mm_);
++        const auto previous = m->preview(r.prompt, 0, mm_);
++        if (!previous.matched_tokens) return false;
++        const auto base = m->preview(r.prompt, 0, public_mm);
++        return previous.matched_tokens > base.matched_tokens ||
++               (previous.matched_tokens == base.matched_tokens &&
++                previous.memory_matched_tokens > base.memory_matched_tokens);
++    }
++    bool save_response_end(const Request& r, int64_t pos, int32_t rows, bool prefill, int64_t floor) override {
++        media_keys(r, &mm_, salt_id, false);
++        return m->save_response_end(r, mm_, pos, rows, prefill, floor, response_end_capture_fn);
++    }
++    CacheHit take_response_end(const Request& r) override {
++        media_keys(r, &mm_, salt_id, false);
++        return m->take_response_end(r, mm_);
++    }
++    void release_response_restore(uint64_t id) override { m->release_response_restore(id); }
++    int64_t preview_response_end(const std::string& label, const std::vector<int32_t>& ids, bool* host) const override {
++        return m->preview_response_end(label, ids, host);
++    }
++    std::shared_ptr<DiskPrefixProbe> disk_prefix_probe(const Request& r, int64_t reuse_grid, bool response) const override {
+         std::vector<MMContentKey> mm;
+-        media_keys(r, &mm, salt_id);
++        media_keys(r, &mm, salt_id, false);
++        if (response && response_end_session(r)) {
++            auto scoped = mm;
++            response_scope_key(r.session_label, &scoped);
++            return m->disk_prefix_probe(r.prompt, mm, reuse_grid, &scoped);
++        }
+         return m->disk_prefix_probe(r.prompt, mm, reuse_grid);
+     }
+ 
+diff --git a/core/sched/scheduler.cpp b/core/sched/scheduler.cpp
+--- a/core/sched/scheduler.cpp
++++ b/core/sched/scheduler.cpp
+@@ -1009,19 +1009,29 @@
+     return dropped;
+ }
+ 
+-int Scheduler::preview_prefix(const std::vector<int32_t>& tokens, PrefixPreview* out) const {
++int Scheduler::preview_prefix(const std::vector<int32_t>& tokens, PrefixPreview* out,
++                              const std::string& label) const {
+     std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
+     if (!lk.owns_lock()) return RAD_E_STATE;
+     if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
+     /* Exact resume without checkpoints uses the step quantum grid, with origin zero. Resolve
+      * the tier counts on that grid alongside the match so a mixed tail is excluded correctly. */
+     const int64_t reuse_grid = geo_.exact && !geo_.checkpoints() ? geo_.grid : 0;
+-    const int status = pc_->preview(tokens, out, reuse_grid);
++    const int status = pc_->preview(tokens, out, reuse_grid, cfg_.checkpoint_response_end ? label : std::string{});
+     if (status < 0) return status;
+     if (hit_holes_trunk_ || (hit_needs_window_ && !kv_->has_window_snapshot())) {
+         const auto revision = out->revision;
+         *out = PrefixPreview{};
+         out->revision = revision;
++    } else if (cfg_.checkpoint_response_end && !label.empty()) {
++        bool host = false;
++        const int64_t tip = pc_->preview_response_end(label, tokens, &host);
++        if (tip > out->memory_matched_tokens) {
++            out->matched_tokens = std::max(out->matched_tokens, tip);
++            out->memory_matched_tokens = tip;
++            out->vram_tokens = host ? 0 : tip;
++            out->ram_tokens = host ? tip : 0;
++        }
+     }
+     return RAD_OK;
+ }
+@@ -1032,7 +1042,7 @@
+     if (hit_holes_trunk_ || (hit_needs_window_ && !kv_->has_window_snapshot()))
+         return std::make_shared<DiskPrefixProbe>();
+     const int64_t reuse_grid = geo_.exact && !geo_.checkpoints() ? geo_.grid : 0;
+-    return pc_->disk_prefix_probe(request, reuse_grid);
++    return pc_->disk_prefix_probe(request, reuse_grid, cfg_.checkpoint_response_end);
+ }
+ 
+ int64_t Scheduler::evict_prefix_until(const std::function<bool()>& enough) {
+@@ -1138,7 +1148,7 @@
+ /* What a request computed, into the prefix cache, while it still owns the blocks: at its close,
+  * and at a preemption, whose recompute then adopts its prompt instead of computing it again.
+  * True when published. */
+-bool Scheduler::publish_prefix(SchedReq& s) {
++bool Scheduler::publish_prefix(SchedReq& s, int64_t through) {
+     if (cfg_.prefix_cache && pc_ && kv_->has_sequence(s.req->id) &&
+         s.req->n_computed > 0 && !kv_->has_runtime_window(s.req->id)) {
+         /* R-SWA: a sequence with a runtime window is not published (KVManager::set_window). Its
+@@ -1156,8 +1166,8 @@
+             pub_blocks_[i] = kv_->block_table(s.req->id, cg[i]);
+         }
+         if (ok) {
+-            int64_t n_pub = s.req->n_computed;
+-            if (geo_.exact) {
++            int64_t n_pub = std::min<int64_t>(s.req->n_computed, through);
++            if (geo_.exact && !s.req->response_end_lineage) {
+                 /* --prefix-resume exact: publish only prefixes computed in whole cold-prefill
+                  * grid chunks (up to grid_floor of the computed prompt). Short prompts, partial
+                  * tail chunks and 1-token decode steps compute KV in a different step shape than
+@@ -1166,7 +1176,7 @@
+                  * chain to diverge from a cold run. An explicit Request::checkpoint_at is kept
+                  * so callers opting into a shared-head checkpoint can still resume there. */
+                 const int64_t prompt_done =
+-                    std::min<int64_t>(s.req->n_computed, (int64_t)s.req->prompt.size());
++                    std::min<int64_t>(n_pub, (int64_t)s.req->prompt.size());
+                 n_pub = geo_.grid_floor(prompt_done);
+                 if (s.req->checkpoint_at > 0 && geo_.quantum > 0) {
+                     const int64_t keep = s.req->checkpoint_at / geo_.quantum * geo_.quantum;
+@@ -1212,7 +1222,14 @@
+      * owned. insert() takes its own KV references, so the blocks survive the free below. Cancelled
+      * and failed requests are published too; their prompts were computed, and a client that hangs
+      * up mid-answer is likely to ask for that prefix again. */
+-    if (publish) (void)publish_prefix(s);
++    if (publish) {
++        // A budget can end inside an accepted verify. Its last emitted token then
++        // completes a page beyond the saved frontier. Keep that page exclusive
++        // to the endpoint so the next append can write its remaining positions.
++        const bool endpoint = st == ReqState::Finished && cfg_.checkpoint_response_end &&
++                              !s.req->output.empty() && response_end_session(*s.req);
++        (void)publish_prefix(s, endpoint ? s.seq_len() - 1 : s.req->n_computed);
++    }
+ 
+     if (cfg_.prefix_cache && pc_) pc_->release(*s.req);
+     /* The control-vector slot may be written again once no request can reach a step: this one is
+@@ -1245,6 +1262,7 @@
+         /* A preempted request has had its blocks taken, but the manager may still know the
+          * sequence and a state slot; asking first avoids relying on free_sequence() being
+          * idempotent. */
++        if (s.req->response_end_lineage) pc_->release_response_restore(s.req->id);
+         kv_->free_sequence(s.req->id);
+     }
+     if (!defer_free) drop_card(s);
+@@ -1479,6 +1497,7 @@
+ }
+ 
+ void Scheduler::free_kv(SchedReq& s) {
++    if (s.req->response_end_lineage) pc_->release_response_restore(s.req->id);
+     kv_->free_sequence(s.req->id);
+     drop_card(s);
+ }
+@@ -2197,6 +2216,11 @@
+     /* Its blocks go: a copy out of them stops here, and starts over once the recompute (which
+      * adopts what was just published) is back at the prompt's end. */
+     export_end(s);
++    if (r.response_end_lineage) {
++        pc_->release_response_restore(r.id);
++        pc_->end_scope(r);
++        r.response_end_lineage = false;
++    }
+     kv_->preempt(r.id);
+     drop_card(s);
+     r.n_computed = 0;
+@@ -2303,6 +2327,23 @@
+         room_wait_ = true;
+         return kAdmitWait;
+     }
++    if (r.n_computed == 0 && cfg_.prefix_cache && cfg_.checkpoint_response_end &&
++        response_end_session(r) && !tree_ && !hit_holes_trunk_ && !hit_needs_window_ &&
++        !kv_->has_runtime_window(r.id)) {
++        const CacheHit end = pc_->take_response_end(r);
++        if (end.checkpoint_slot >= 0) {
++            r.response_end_lineage = true;
++            r.n_computed = r.n_cached = end.n_linear_tokens;
++            s.draft_lo = s.ram_draft_lo = 0;
++            s.draft_hi = s.ram_draft_hi = r.n_cached;
++            s.ckpt_src = end.checkpoint_slot;
++            s.hit_attn = end.n_attn_tokens;
++            RAD_DEBUG("request %llu resumed its completed answer at %lld tokens",
++                      (unsigned long long)r.id, (long long)r.n_cached);
++        } else if (!r.response_end_lineage) {
++            r.response_end_lineage = pc_->prefer_response_scope(r);
++        }
++    }
+ 
+     if (r.n_computed == 0 && cfg_.prefix_cache) {
+         /* Restore before the lookup, which stops at the first block the tiers hold. This is
+@@ -2316,21 +2357,28 @@
+         const bool whole_only = n_deferred_ > 0 && !s.restore_waited;
+         HitCap cap;
+         const bool capped = refill_cap(r, &cap);
+-        const RestoreResult rr = pc_->restore(r, whole_only, capped ? &cap : nullptr);
+-        /* Once handoff_import() is done with the parcel (imported == true), drop Request's hold
+-         * immediately so P2P staging slots and the host snapshot slot return to their pools as
+-         * soon as Engine::import_hold_ drains (one step), rather than staying pinned for the
+-         * entire decode generation. */
+-        if (r.parcel_in && r.parcel_in->imported) r.parcel_in.reset();
+-        if (rr == RestoreResult::Declined) {
+-            s.restore_waited = true;
+-            admit_next_step_ = true;
+-            RAD_DEBUG("admit %llu: the restore waits a step for %d deferred release(s)",
+-                      (unsigned long long)r.id, n_deferred_);
+-            return RAD_E_FULL;
++        CacheHit h;
++        for (;;) {
++            const RestoreResult rr = pc_->restore(r, whole_only, capped ? &cap : nullptr);
++            /* Once handoff_import() is done with the parcel (imported == true), drop Request's hold
++             * immediately so P2P staging slots and the host snapshot slot return to their pools as
++             * soon as Engine::import_hold_ drains (one step), rather than staying pinned for the
++             * entire decode generation. */
++            if (r.parcel_in && r.parcel_in->imported) r.parcel_in.reset();
++            if (rr == RestoreResult::Declined) {
++                s.restore_waited = true;
++                admit_next_step_ = true;
++                RAD_DEBUG("admit %llu: the restore waits a step for %d deferred release(s)",
++                          (unsigned long long)r.id, n_deferred_);
++                return RAD_E_FULL;
++            }
++            s.restore_cut = rr == RestoreResult::Cut;
++            h = pc_->lookup(r, &hit_blocks_, capped ? &cap : nullptr);
++            /* A private disk snapshot can fail verification or lose its slot to
++             * memory pressure. Look up the ordinary prefill prefix once in that case. */
++            if (!r.response_end_lineage || h.checkpoint_slot >= 0) break;
++            r.response_end_lineage = false;
+         }
+-        s.restore_cut = rr == RestoreResult::Cut;
+-        const CacheHit h = pc_->lookup(r, &hit_blocks_, capped ? &cap : nullptr);
+         if (h.given_back > 0) {
+             m_.draft_refill_tokens += h.given_back;
+             ++m_.draft_refills;
+@@ -2626,6 +2674,11 @@
+ 
+ void Scheduler::undo_hit(SchedReq& s) {
+     Request& r = *s.req;
++    if (r.response_end_lineage) {
++        pc_->release_response_restore(r.id);
++        pc_->end_scope(r);
++        r.response_end_lineage = false;
++    }
+     /* preempt(), not free_sequence(): the sequence stays known to the manager at zero tokens,
+      * where a fresh attempt starts. */
+     if (kv_->has_sequence(r.id)) kv_->preempt(r.id);
+@@ -4042,7 +4095,9 @@
+             else pc_->commit_checkpoint(r, cpos);
+         }
+ 
++        const int64_t computed_before = r.n_computed;
+         if (e.is_prefill) {
++            if (r.response_end_lineage && e.ckpt_restore >= 0) pc_->release_response_restore(r.id);
+             r.n_computed += e.n_tokens;
+             /* The chunk is committed: a window group returns its blocks below the window now,
+              * not at this sequence's next ensure(), which may be steps away. */
+@@ -4232,6 +4287,39 @@
+          * writes; its commit finds the request not running and returns them. */
+         const bool carried = next_open_ && s.entry_next >= 0;
+ 
++        const bool natural_end = eos || (r.max_tokens > 0 && (int64_t)r.output.size() >= r.max_tokens) ||
++                                 (ctx_limit_ > 0 && s.seq_len() >= ctx_limit_);
++        const int64_t response_pos = std::min<int64_t>(r.n_computed, s.seq_len() - 1);
++        const int64_t grid = e.is_prefill ? 0 : response_end_grid(computed_before, response_pos);
++        if (!carried && (natural_end || grid) && !overflowed && !lp_failed && !server::sink_cancelled(r.sink) &&
++            cfg_.checkpoint_response_end && cfg_.prefix_cache && pc_->supports_response_capture() &&
++            response_end_session(r) &&
++            !tree_ && !hit_holes_trunk_ && !hit_needs_window_ && !kv_->has_runtime_window(r.id)) {
++            /* The bonus has been sampled but has no KV yet. The length budget can also stop
++             * inside accepted drafts. Capture exactly the visible processed input rows. */
++            const int64_t pos = response_pos;
++            const int32_t rows = e.is_prefill ? 0 : (int32_t)(pos - computed_before);
++            /* block_end records the current context pass after this commit. The capture
++             * callback verifies that the pass succeeded. Its history up to ctx0 came
++             * from a previous fill or a seeded DFlash2 snapshot. */
++            const int64_t floor = e.is_prefill ? s.ram_draft_lo : draft_floor(s, computed_before);
++            const bool covered = e.is_prefill ? s.ram_draft_hi >= pos : s.draft_hi >= computed_before;
++            if (grid && covered && floor < grid) {
++                if (!r.response_end_lineage) {
++                    /* Make the original prefill's normal checkpoints reachable before
++                     * assigning newly decoded snapshots their private session ancestry. */
++                    publish_prefix(s, (int64_t)r.prompt.size());
++                    pc_->end_scope(r);
++                    r.response_end_lineage = true;
++                }
++                if (pc_->save_response_grid(r, grid, (int32_t)(grid - computed_before), floor))
++                    ++m_.checkpoints_written;
++            }
++            if (natural_end && (e.is_prefill ? pos == r.n_computed : rows > 0) && covered && floor < pos &&
++                pc_->save_response_end(r, pos, rows, e.is_prefill, floor))
++                ++m_.checkpoints_written;
++        }
++
+         /* Finish. emit() already stops at max_tokens, so the resize below is a backstop: a >=
+          * test that can only be == is easy to break quietly later. */
+         if (overflowed) {
+diff --git a/core/sched/scheduler.h b/core/sched/scheduler.h
+--- a/core/sched/scheduler.h
++++ b/core/sched/scheduler.h
+@@ -464,8 +464,17 @@
+     /* Drop only VRAM-resident prefix-cache entries (used by Engine::park before discarding
+      * elastic VRAM), keeping host-tiered entries and their reachable checkpoints intact. */
+     int64_t  drop_vram_prefix_cache();
++    /* A verify crossing the durable grid must retire before another trunk
++     * forward mutates its accepted GDN factors. */
++    int64_t response_end_grid(int64_t before, int64_t after) const {
++        const auto stride = geo_.checkpoint_interval;
++        if (!cfg_.checkpoint_response_end || !geo_.exact || stride <= 0 || after <= before) return 0;
++        const auto pos = after / stride * stride;
++        return pos > before ? pos : 0;
++    }
+     /* A read-only view of the current index. RAD_E_STATE when the step lock is busy. */
+-    int preview_prefix(const std::vector<int32_t>& tokens, PrefixPreview* out) const;
++    int preview_prefix(const std::vector<int32_t>& tokens, PrefixPreview* out,
++                       const std::string& label = {}) const;
+     uint64_t prefix_preview_revision() const { return pc_ ? pc_->preview_revision() : 0; }
+     std::shared_ptr<DiskPrefixProbe> disk_prefix_probe(const Request& request) const;
+     /* Least recently used entries leave VRAM until `enough()` (called under the step lock) holds
+@@ -1189,7 +1198,7 @@
+     static StepEntry make_draft_entry(const Request* rq, uint64_t seq, int32_t slot, int32_t card,
+                                       int32_t n_tokens, int32_t ctx_len);
+     bool preempt_back();                                      /* true: the victim published its prefix */
+-    bool publish_prefix(SchedReq& s);
++    bool publish_prefix(SchedReq& s, int64_t through = INT64_MAX);
+     /* A preempted request waits until the pool can hold its WHOLE remaining recompute, the rest
+      * of every running prefill, and one block of headroom per runner. Admitting it against only
+      * the next token steals the blocks a running prefill still needs and preempt_back() resets
+diff --git a/core/server/adapters.h b/core/server/adapters.h
+--- a/core/server/adapters.h
++++ b/core/server/adapters.h
+@@ -184,8 +184,9 @@
+     }
+ 
+     int64_t reset_prefix_cache() override { return s_->reset_prefix_cache(); }
+-    int preview_prefix(const std::vector<int32_t>& tokens, PrefixPreview* out) const override {
+-        return s_->preview_prefix(tokens, out);
++    int preview_prefix(const std::vector<int32_t>& tokens, PrefixPreview* out,
++                       const std::string& label) const override {
++        return s_->preview_prefix(tokens, out, label);
+     }
+     uint64_t prefix_preview_revision() const override { return s_->prefix_preview_revision(); }
+     int64_t max_in_flight() const override { return s_->max_in_flight(); }
+diff --git a/core/server/iface.h b/core/server/iface.h
+--- a/core/server/iface.h
++++ b/core/server/iface.h
+@@ -204,7 +204,7 @@
+      * cache's references is safe against a running step (blocks a live sequence holds stay
+      * allocated), but it takes the scheduler's lock because a step may be inserting into the map. */
+     virtual int64_t reset_prefix_cache() { return RAD_E_UNSUPPORTED; }
+-    virtual int preview_prefix(const std::vector<int32_t>&, PrefixPreview*) const {
++    virtual int preview_prefix(const std::vector<int32_t>&, PrefixPreview*, const std::string&) const {
+         return RAD_E_UNSUPPORTED;
+     }
+     virtual uint64_t prefix_preview_revision() const { return 0; }
+diff --git a/core/server/server.cpp b/core/server/server.cpp
+--- a/core/server/server.cpp
++++ b/core/server/server.cpp
+@@ -1995,7 +1995,8 @@
+ 
+     const auto& tokens = r.prompts.front().tokens;
+     PrefixPreview result;
+-    const int status = deps_.sched->preview_prefix(tokens, &result);
++    const auto label = scheduled_chat(req, r) ? r.session_label : std::string{};
++    const int status = deps_.sched->preview_prefix(tokens, &result, label);
+     if (status == RAD_E_STATE) {
+         err.status = 503;
+         err.type = "service_unavailable";
+@@ -2073,11 +2074,15 @@
+     return serve(req, r);
+ }
+ 
+-HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
+-    r.peer = req.peer;
+-    r.chat_scheduling = r.endpoint == Endpoint::Chat && r.shape == ApiShape::OpenAI &&
++bool Server::scheduled_chat(const HttpRequest& req, const OaiRequest& r) const {
++    return r.endpoint == Endpoint::Chat && r.shape == ApiShape::OpenAI &&
+         r.n_choices() == 1 && !coherence_chat_id(r.session_label).empty() &&
+         deps_.front && deps_.front->caller_is_operator(req);
++}
++
++HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
++    r.peer = req.peer;
++    r.chat_scheduling = scheduled_chat(req, r);
+     if (auto no = admit(r.n_choices(), req.peer, r.shape, r.prompts.size() > 1 ? "prompt" : "n"))
+         return *no;
+     log_admitted(r);
+diff --git a/core/server/server.h b/core/server/server.h
+--- a/core/server/server.h
++++ b/core/server/server.h
+@@ -374,6 +374,7 @@
+ 
+     /* ------------------------------------------------------------------ server.cpp */
+     HttpResponse handle_chat(const HttpRequest& req);
++    bool scheduled_chat(const HttpRequest& req, const OaiRequest& r) const;
+     HttpResponse handle_cache_preview(const HttpRequest& req);
+     HttpResponse handle_warm_tool_grammar(const HttpRequest& req);
+     HttpResponse handle_prefetch_snapshot(const HttpRequest& req);
+diff --git a/tests/config_test.cpp b/tests/config_test.cpp
+--- a/tests/config_test.cpp
++++ b/tests/config_test.cpp
+@@ -1296,6 +1296,14 @@
+ /* --draft-window takes exactly two names; the default is kDraftWindowDefault, which the help text
+  * also states. Whether the window can adapt (a serial drafter, depth above zero) is decided by the
+  * scheduler with the program in hand, not the parser. */
++TEST(response_end_checkpoints_are_opt_in) {
++    Config cfg;
++    CHECK_EQ(parse({}, &cfg), RAD_OK);
++    CHECK(!cfg.checkpoint_response_end);
++    CHECK_EQ(parse({ "--checkpoint-response-end" }, &cfg), RAD_OK);
++    CHECK(cfg.checkpoint_response_end);
++}
++
+ TEST(the_draft_window_is_fixed_or_adaptive) {
+     Config d;
+     CHECK_EQ(parse({}, &d), RAD_OK);
+diff --git a/tests/mem_test.cpp b/tests/mem_test.cpp
+--- a/tests/mem_test.cpp
++++ b/tests/mem_test.cpp
+@@ -4580,6 +4580,43 @@
+     CHECK_EQ(jobs[0].blocks[0], 77);
+ }
+ 
++TEST(the_response_endpoint_is_visible_only_on_its_own_session_row) {
++    IdleTiers t;
++    init_tiers(t);
++    const std::string label = "coherence-" + std::string(64, 'b');
++    const std::vector<BlockHash> pages{bh(1), bh(2)};
++    t.note_session(7, pages, 32, 100, label);
++
++    IdleTiers::SessionInfo tip;
++    tip.id = 8;
++    tip.label = label;
++    tip.n_tokens = tip.resume_tokens = 53;
++    tip.first_seen_ns = tip.last_used_ns = 200;
++    tip.bytes = 4096;
++    tip.on_host = 4;
++    t.note_response_end(tip);
++    auto rows = t.sessions();
++    REQUIRE_EQ(rows.size(), 2u);
++    CHECK_EQ(rows[0].id, 8u);
++    CHECK_EQ(rows[0].resume_tokens, 53);
++    CHECK_EQ(rows[0].disk_tokens, 0);
++    CHECK_EQ(rows[0].on_host, 4);
++    CHECK_EQ(rows[0].snapshots, 1);
++    CHECK_EQ(rows[1].resume_tokens, 0);
++    // Publishing full pages later must merge with the existing partial endpoint.
++    t.note_session(8, {bh(4), bh(5), bh(6)}, 48, 210, label);
++    rows = t.sessions();
++    REQUIRE_EQ(rows.size(), 2u);
++    CHECK_EQ(rows[0].n_tokens, 53);
++    CHECK_EQ(rows[0].on_device, 0);
++    CHECK_EQ(rows[0].snapshots, 1);
++    t.drop_response_end(8);
++    rows = t.sessions();
++    REQUIRE_EQ(rows.size(), 2u);
++    CHECK_EQ(rows[0].n_tokens, 48);
++    CHECK_EQ(rows[0].resume_tokens, 0);
++}
++
+ TEST(the_session_view_reports_where_a_conversation_actually_is) {
+     IdleTiers t;
+     init_tiers(t, 2048, 1024);
+@@ -7180,6 +7217,17 @@
+     CHECK_OK(rad_stream_sync(st));
+     CHECK_EQ(states_wrong(f.kv, 0, b, a), 0ll);
+ 
++    // A decode capture writes its selected GDN prefix into the blob directly.
++    // Gathering the other groups must preserve those bytes and leave the running
++    // sequence's anchor and speculative factor slot intact.
++    std::vector<unsigned char> gathered(blob, blob + f.kv.checkpoint_bytes());
++    std::fill(gathered.begin(), gathered.begin() + lin->bytes_per_state, 0x5A);
++    std::memset(blob, 0x5A, (size_t)f.kv.checkpoint_bytes());
++    CHECK_OK(f.kv.checkpoint_save(a.data(), (int)a.size(), ck, st, nullptr, nullptr, G_GDN));
++    CHECK_OK(rad_stream_sync(st));
++    CHECK(std::equal(gathered.begin(), gathered.end(), blob));
++    CHECK_EQ(states_wrong(f.kv, 0, b, a), 0ll);
++
+     /* Refusals move no bytes: a slot the store does not hold, too few groups named, a sequence
+      * with no state slot, and a manager with no store. */
+     fill_states(f.kv, 0);
+@@ -7658,6 +7706,153 @@
+     CHECK(!f.kv.has_draft_window(again));
+ }
+ 
++TEST(response_end_ram_draft_window_keeps_the_partial_last_page) {
++    Fixture f;
++    auto groups = hybrid_groups();
++    auto draft = paged_group("draft", RAD_KV_WINDOW, 2, 16, { 6 }, 64);
++    draft.drafter = true;
++    groups.push_back(draft);
++    REQUIRE_EQ(f.build_groups(groups), RAD_OK);
++    const int32_t g = (int32_t)groups.size() - 1;
++    f.add_ensure(1, 135);
++    std::vector<int32_t> rows;
++    REQUIRE(f.kv.window_rows(1, 135, &rows, nullptr, 64));
++    REQUIRE_EQ(rows.size(), 5u);
++    for (size_t i = 0; i < rows.size(); ++i)
++        CHECK_EQ(rows[i], f.kv.block_table(1, g)[4 + i]);
++    CHECK(!f.kv.window_rows(1, 135, &rows, nullptr, 80));
++
++    REQUIRE_EQ(f.kv.add_sequence(2), RAD_OK);
++    REQUIRE_EQ(f.kv.seed_window(2, 135, true), RAD_OK);
++    CHECK_EQ(f.kv.first_block_pos(2, g), 64ll);
++    REQUIRE(f.kv.window_rows(2, 135, &rows, nullptr, 0));
++    CHECK(rows == f.kv.block_table(2, g));
++}
++
++TEST(response_ends_retain_multiple_chats_and_keep_half_the_slots_available_for_the_grid) {
++    Fixture f;
++    f.cfg.checkpoint_slots = 4;
++    auto groups = hybrid_groups();
++    auto draft = paged_group("draft", RAD_KV_WINDOW, 2, 16, {6}, 64);
++    draft.drafter = true;
++    groups.push_back(draft);
++    REQUIRE_EQ(f.build_groups(groups), RAD_OK);
++    HostArena ram;
++    const int64_t bytes = f.kv.draft_window_bytes();
++    REQUIRE_EQ(ram.open(bytes, bytes * f.cfg.checkpoint_slots), RAD_OK);
++    f.kv.set_draft_store(&ram, 0);
++    IdleTiers tiers;
++    REQUIRE_EQ(tiers.configure(tier_config(1 << 20, 1024)), RAD_OK);
++    f.pc.set_tiers(&tiers);
++    const auto tokens = tok_run(900, 320);
++    publish(f, 80, tokens, 320);
++    const auto chain = chain_of(tokens);
++    for (int p = 64; p <= 256; p += 64) REQUIRE(ckpt_at(f, 80, chain, p) >= 0);
++    f.pc.begin_step();
++    CHECK_EQ(f.kv.free_checkpoint_slots(), 0);
++
++    const auto label = [](uint64_t id) { return "coherence-" + std::string(64, char('a' + id)); };
++    const auto save = [&](uint64_t id, bool ok) {
++        Request r;
++        r.id = id;
++        r.session_label = label(id);
++        r.prompt = tok_run(500 + (int32_t)id, 67);
++        f.add_ensure(id, 67);
++        const bool saved = f.pc.save_response_end(r, {}, 67, 0, true, 0,
++            [&](uint64_t, int32_t slot, int64_t, int32_t, bool, int64_t) {
++                f.kv.mark_draft_window(slot, ok);
++                return ok;
++            });
++        f.kv.free_sequence(id);
++        return saved;
++    };
++    REQUIRE(save(1, true));
++    REQUIRE(save(2, true));
++    CHECK_EQ(f.pc.response_end_tokens(label(1), 1), 67);
++    CHECK_EQ(f.pc.response_end_tokens(label(2), 2), 67);
++    CHECK(!save(3, false));
++    CHECK_EQ(f.pc.response_end_tokens(label(1), 1), 67);
++    CHECK_EQ(f.pc.response_end_tokens(label(2), 2), 67);
++    REQUIRE(save(3, true));
++    CHECK_EQ(f.pc.response_end_tokens(label(1), 1), 0);
++    CHECK_EQ(f.pc.response_end_tokens(label(2), 2), 67);
++    CHECK_EQ(f.pc.response_end_tokens(label(3), 3), 67);
++    CHECK_EQ(f.pc.checkpoints(80).size() + (size_t)f.kv.free_checkpoint_slots(), 2u);
++    f.kv.free_sequence(80);
++    f.pc.drop_vram();
++    CHECK_EQ(f.pc.response_end_tokens(label(2), 2), 0);
++    CHECK_EQ(f.pc.response_end_tokens(label(3), 3), 0);
++    CHECK_EQ(f.kv.pool_bytes_used(G_FULL), 0);
++}
++
++TEST(response_end_adopts_its_own_partial_page_and_checks_exact_session_tokens_and_media) {
++    Fixture f;
++    f.cfg.checkpoint_slots = 4;
++    auto groups = hybrid_groups();
++    auto draft = paged_group("draft", RAD_KV_WINDOW, 2, 16, {6}, 64);
++    draft.drafter = true;
++    groups.push_back(draft);
++    REQUIRE_EQ(f.build_groups(groups), RAD_OK);
++    HostArena ram;
++    const int64_t bytes = f.kv.draft_window_bytes();
++    REQUIRE_EQ(ram.open(bytes, bytes * f.cfg.checkpoint_slots), RAD_OK);
++    f.kv.set_draft_store(&ram, 0);
++
++    Request turn;
++    turn.id = 1;
++    turn.session_label = "coherence-" + std::string(64, '1');
++    turn.prompt = tok_run(200, 160);
++    turn.output = {17, 18, 19, 20};
++    const int pos = 163;
++    const std::vector<MMContentKey> media{{16, 32, 9123}};
++    f.add_ensure(turn.id, pos);
++    const auto capture = [&](uint64_t id, int32_t slot, int64_t end, int32_t rows, bool prefill, int64_t floor) {
++        CHECK_EQ(id, turn.id);
++        CHECK_EQ(end, pos);
++        CHECK_EQ(rows, 2);
++        CHECK(!prefill);
++        CHECK_EQ(floor, 0);
++        f.kv.mark_draft_window(slot, true);
++        return true;
++    };
++    REQUIRE(f.pc.save_response_end(turn, media, pos, 2, false, 0, capture));
++    const auto group = f.pc.cached_groups().front();
++    const auto page = f.kv.block_table(turn.id, group).back();
++    f.kv.free_sequence(turn.id);
++    CHECK_EQ(f.kv.block_refcount(group, page), 1);
++    CHECK_EQ(f.pc.response_end_tokens(turn.session_label, turn.id), pos);
++    CHECK_EQ(f.pc.response_end_tokens(turn.session_label, 42), 0);
++    Request next;
++    next.id = 2;
++    next.prompt = turn.prompt;
++    next.prompt.insert(next.prompt.end(), turn.output.begin(), turn.output.end());
++    next.prompt.push_back(990);
++    REQUIRE_EQ(f.kv.add_sequence(next.id), RAD_OK);
++    next.session_label = "coherence-" + std::string(64, '2');
++    CHECK_EQ(f.pc.take_response_end(next, media).checkpoint_slot, -1);
++    next.session_label = turn.session_label;
++    CHECK_EQ(f.pc.take_response_end(next, {{16, 32, 7}}).checkpoint_slot, -1);
++    CHECK_EQ(f.pc.preview_response_end(next.session_label, next.prompt), 0);
++    next.prompt[161]++;
++    CHECK_EQ(f.pc.take_response_end(next, media).checkpoint_slot, -1);
++    next.prompt[161]--;
++    CHECK_EQ(f.pc.lookup(next.prompt, media).checkpoint_slot, -1);
++
++    const auto hit = f.pc.take_response_end(next, media);
++    REQUIRE(hit.checkpoint_slot >= 0);
++    CHECK_EQ(hit.n_linear_tokens, pos);
++    CHECK_EQ(f.kv.block_table(next.id, group).back(), page);
++    CHECK_EQ(f.kv.block_refcount(group, page), 1);
++    CHECK_EQ(f.pc.response_end_tokens(turn.session_label, turn.id), 0);
++    CHECK(f.kv.checkpoint_held(hit.checkpoint_slot));
++    REQUIRE_EQ(f.kv.ensure(next.id, pos + 3), RAD_OK);
++    CHECK(f.kv.take_pending_copies().empty());  /* the writable tail was transferred */
++    f.pc.release_response_restore(next.id);
++    CHECK(!f.kv.checkpoint_held(hit.checkpoint_slot));
++    f.kv.free_sequence(next.id);
++    CHECK_EQ(f.kv.block_refcount(group, page), 0);
++}
++
+ TEST(a_refill_cap_is_waived_only_for_a_resident_complete_draft_window) {
+     Fixture f;
+     f.cfg.checkpoint_slots = 4;
+@@ -7797,6 +7992,78 @@
+     return a;
+ }
+ 
++TEST(first_cold_decode_grid_inherits_the_published_pages_without_exposing_its_state_to_other_chats) {
++    Fixture f;
++    f.cfg.checkpoint_response_end = true;
++    REQUIRE_EQ(f.build(), RAD_OK);
++    REQUIRE_EQ(f.pc.configure(f.cfg, &f.kv, f.cfg.checkpoint_interval, true), RAD_OK);
++    PCBinding<PrefixCache> binding(&f.pc);
++    Request r = turn(1, tok_run(10, 65), tok_run(1000, 89));
++    r.session_label = "coherence-" + std::string(64, 'a');
++    r.chat_scheduling = true;
++    f.add_ensure(r.id, 154);
++    int32_t normal = -1;
++    REQUIRE_EQ(binding.reserve_checkpoint(r, 64, &normal), RAD_OK);
++    REQUIRE(normal >= 0);
++    binding.commit_checkpoint(r, 64);
++    std::vector<std::vector<int32_t>> tables;
++    for (int32_t g : f.pc.cached_groups()) tables.push_back(f.kv.block_table(r.id, g));
++    REQUIRE_EQ(binding.insert(r, tables, 65), RAD_OK);
++    binding.end_scope(r);
++    r.response_end_lineage = true;
++    bool complete = false;
++    binding.response_end_capture_fn = [&](uint64_t, int32_t, int64_t pos, int32_t rows, bool prefill, int64_t) {
++        CHECK_EQ(pos, 128);
++        CHECK_EQ(rows, 3);
++        CHECK(!prefill);
++        return complete;
++    };
++    const int64_t free = f.kv.free_checkpoint_slots();
++    CHECK(!binding.save_response_grid(r, 128, 3, 0));
++    CHECK_EQ(f.kv.free_checkpoint_slots(), free);
++    complete = true;
++    REQUIRE(binding.save_response_grid(r, 128, 3, 0));
++    REQUIRE_EQ(binding.insert(r, tables, 154), RAD_OK);
++    const auto group = f.pc.cached_groups().front();
++    CHECK_EQ(f.kv.block_refcount(group, tables.front().front()), 2);
++    f.kv.free_sequence(r.id);
++    CHECK_EQ(f.kv.block_refcount(group, tables.front().front()), 1);
++    auto follow = turn(2, cat(r.prompt, r.output), {});
++    follow.session_label = r.session_label;
++    REQUIRE(binding.prefer_response_scope(follow));
++    CHECK_EQ(binding.lookup(follow, nullptr, nullptr).n_linear_tokens, 64);
++    follow.response_end_lineage = true;
++    CHECK_EQ(binding.lookup(follow, nullptr, nullptr).n_linear_tokens, 128);
++    follow.session_label.back() = 'b';
++    CHECK(!binding.prefer_response_scope(follow));
++    CHECK_EQ(binding.lookup(follow, nullptr, nullptr).n_linear_tokens, 0);
++}
++
++TEST(response_derived_grid_checkpoints_are_reachable_only_with_the_saved_chat_and_matching_media) {
++    Fixture f;
++    REQUIRE_EQ(f.build(), RAD_OK);
++    PCBinding<PrefixCache> binding(&f.pc);
++    Request writer = turn(101, tok_run(100, 320), {}, one_picture(32, 16, 84));
++    writer.session_label = "coherence-" + std::string(64, 'a');
++    writer.response_end_lineage = true;
++    REQUIRE(serve_turn(f, binding, writer, 256) >= 0);
++
++    Request follow = turn(102, writer.prompt, {}, writer.media);
++    follow.session_label = writer.session_label;
++    follow.chat_scheduling = true;
++    CHECK(binding.prefer_response_scope(follow));
++    CHECK_EQ(binding.lookup(follow, nullptr, nullptr).checkpoint_slot, -1);
++    follow.response_end_lineage = true;
++    CHECK_EQ(binding.lookup(follow, nullptr, nullptr).n_linear_tokens, 256);
++    follow.session_label.back() = 'b';
++    CHECK(!binding.prefer_response_scope(follow));
++    CHECK_EQ(binding.lookup(follow, nullptr, nullptr).checkpoint_slot, -1);
++    follow.session_label = writer.session_label;
++    follow.media = one_picture(32, 16, 85);
++    CHECK(!binding.prefer_response_scope(follow));
++    CHECK_EQ(binding.lookup(follow, nullptr, nullptr).checkpoint_slot, -1);
++}
++
+ TEST(exact_checkpoints_reuse_only_the_pages_that_generated_each_branch) {
+     Fixture f;
+     REQUIRE_EQ(f.build(true, 12), RAD_OK);
+diff --git a/tests/sched_test.cpp b/tests/sched_test.cpp
+--- a/tests/sched_test.cpp
++++ b/tests/sched_test.cpp
+@@ -9415,6 +9415,24 @@
+ }
+ 
+ /* ================================================================== the token budget per token */
++TEST(response_end_close_publishes_only_whole_pages_before_the_pending_bonus) {
++    Fixture f;
++    f.cfg.checkpoint_response_end = true;
++    f.start_spec(7);
++    auto request = f.request(45, 3);
++    request->session_label = "coherence-" + std::string(64, 'a');
++    request->chat_scheduling = true;
++    const uint64_t id = f.add(std::move(request));
++    f.step_commit(5);
++    CHECK_OK(f.set_draft(id, {21, 22, 23, 24, 25, 26, 27}));
++    REQUIRE(f.sch.step() != nullptr);
++    CHECK_OK(f.commit(99, 0, [](const StepEntry& e) { return e.n_spec; }));
++    REQUIRE_EQ(f.pc.published.size(), 1u);
++    // 48 visible tokens, but only 47 through the endpoint, including two
++    // complete 16-token pages. Publishing 48 would retain its writable page.
++    CHECK_EQ(f.pc.published.front().n_tokens, 47);
++}
++
+ /* A verify step emits up to 1 + n_spec tokens at once. The budget (max_tokens, and the context)
+  * is applied token by token before each reaches the sink: trimming `output` afterwards would leave
+  * the overshoot already streamed, and the same prompt at the same max_tokens would come back
+diff --git a/tests/server_test.cpp b/tests/server_test.cpp
+--- a/tests/server_test.cpp
++++ b/tests/server_test.cpp
+@@ -9,6 +9,7 @@
+ #include "rad_plugin.h"
+ 
+ #include "lora/slots.h"
++#include "server/front.h"
+ #include "server/liveview.h"
+ #include "server/metrics.h"
+ #include "text/chat.h"
+@@ -4321,16 +4322,21 @@
+     struct PreviewScheduler : FakeScheduler {
+         mutable std::vector<int32_t> inspected;
+         int status = RAD_OK;
+-        int preview_prefix(const std::vector<int32_t>& tokens, PrefixPreview* out) const override {
++        mutable std::string inspected_label;
++        int preview_prefix(const std::vector<int32_t>& tokens, PrefixPreview* out,
++                           const std::string& label) const override {
++            inspected_label = label;
+             inspected = tokens;
+             *out = { 32, 16, prefix_preview_revision(), 4, 12, 32 };
+             return status;
+         }
+         uint64_t prefix_preview_revision() const override { return 42; }
+     } scheduler;
++    Front front({}, 0);
+     Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+         o.prefix_cache = true;
+         d.sched = &scheduler;
++        d.front = &front;
+     }});
+     const std::string body = R"({"model":"test-model","messages":[
+         {"role":"system","content":"Use the tool when appropriate."},
+@@ -4338,6 +4344,14 @@
+         "tools":[{"type":"function","function":{"name":"read_value","parameters":{"type":"object"}}}],
+         "chat_template_kwargs":{"enable_thinking":false}})";
+     const char* path = "/v1/chat/completions/cache-preview";
++    auto named = json::parse(body);
++    const std::string label = "coherence-" + std::string(64, 'a');
++    named["session_id"] = label;
++    REQUIRE_EQ(f.post(path, json_dump(named)).status, 200);
++    CHECK_EQ(scheduler.inspected_label, label);
++    front.set_operator_rule([](const HttpRequest&) { return false; });
++    REQUIRE_EQ(f.post(path, json_dump(named)).status, 200);
++    CHECK(scheduler.inspected_label.empty());
+     const HttpResponse preview = f.post(path, body);
+     REQUIRE_EQ(preview.status, 200);
+     CHECK(scheduler.submitted.empty());

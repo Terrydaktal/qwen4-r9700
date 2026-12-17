@@ -1,0 +1,550 @@
+{
+  "date_utc": "2026-12-06",
+  "hardware": "Radeon Pro R9700",
+  "model": "qwen4-35b-a3b-uncensored",
+  "radiance_sha256": "21743e90e55645f4873cbcad8473fb534b247c39db78de709d5dd65e644c43f9",
+  "production_config_sha256": "4f998fcb19c2e3119ba877f1a4b0cd37d563f40fa6adb8594e40a4968dec0d12",
+  "checkpoint_interval": 2048,
+  "candidate_config_change": {
+    "checkpoint-draft-window": true
+  },
+  "method": "Matched isolated baseline and candidate restarts. Every worker received the same one-token warmup. The fresh workers seeded the exact 14,832-token text fixture with a one-token request. The test observed zero speculative proposals from the warmups and seeds. Greedy requests used identical bodies, including seed 42. The first scored request after restart fetched verified data from disk. A repeat measured the resident cache, then an isolated cache reset gave a full-prefill reference. No log-probability diagnostics altered the sampler.",
+  "matched_disk_restore": {
+    "baseline": {
+      "same_tokens": true,
+      "same_finish": true,
+      "first_different_token_1_based": null,
+      "left_id": null,
+      "right_id": null
+    },
+    "draft-window": {
+      "same_tokens": true,
+      "same_finish": true,
+      "first_different_token_1_based": null,
+      "left_id": null,
+      "right_id": null
+    }
+  },
+  "production_tier_recovery": {
+    "state": "resident",
+    "recovered_snapshots": 63,
+    "tier_fingerprint": "b293f68356d63c35b3b5b27b496ab1e970d276244656d15a5de43773d0790533"
+  },
+  "comparison": {
+    "arms": {
+      "baseline": {
+        "matched_warmup": true,
+        "warmups_and_seed_proposed_drafts": 0,
+        "measurements": {
+          "resident-cache": {
+            "arm": "baseline",
+            "phase": "fresh",
+            "case": "resident-cache",
+            "request_sha256": "cb538f5f2aba69c10e3780990eb744b7bcc83556acc64522203f35ea44b70071",
+            "prompt_tokens": 14832,
+            "cached_tokens": 12288,
+            "output_tokens": 11,
+            "ids": [
+              760,
+              20837,
+              369,
+              5983,
+              13,
+              561,
+              12307,
+              369,
+              6105,
+              13,
+              248046
+            ],
+            "text": "The triangle is green. The circle is blue.",
+            "finish": "stop",
+            "draft_timing": {
+              "draft_n": 17,
+              "draft_n_accepted": 7
+            },
+            "ttft_ms": 280.626,
+            "native": {
+              "version": 1,
+              "body_to_sink_ms": 1.990051,
+              "template_render_ms": 0.671241,
+              "history_tokenize_ms": 0.045259999999999995,
+              "tokenize_ms": 0.084301,
+              "sink_to_admit_ms": 1.613356,
+              "admit_to_prompt_ready_ms": 276.383296,
+              "disk_wait_ms": 0.0,
+              "restore_submit_ms": 0.0,
+              "sink_to_first_token_ms": 277.988052,
+              "preempted_ms": 0.0,
+              "last_token_to_final_usage_ms": 0.784323
+            },
+            "counter_deltas": {
+              "draft_accepted_total": 4,
+              "draft_position_accepted_total.0": 1,
+              "draft_position_accepted_total.1": 1,
+              "draft_position_accepted_total.2": 1,
+              "draft_position_accepted_total.3": 1,
+              "draft_position_reached_total.0": 2,
+              "draft_position_reached_total.1": 1,
+              "draft_position_reached_total.2": 1,
+              "draft_position_reached_total.3": 1,
+              "draft_position_reached_total.4": 1,
+              "draft_refill_tokens_total": 2048,
+              "draft_refills_total": 1,
+              "draft_tokens_total": 12,
+              "draft_verify_depth_total.5": 1,
+              "draft_verify_depth_total.7": 1
+            }
+          },
+          "disk-restore": {
+            "arm": "baseline",
+            "phase": "restart",
+            "case": "disk-restore",
+            "request_sha256": "cb538f5f2aba69c10e3780990eb744b7bcc83556acc64522203f35ea44b70071",
+            "prompt_tokens": 14832,
+            "cached_tokens": 14336,
+            "output_tokens": 11,
+            "ids": [
+              760,
+              20837,
+              369,
+              5983,
+              13,
+              561,
+              12307,
+              369,
+              6105,
+              13,
+              248046
+            ],
+            "text": "The triangle is green. The circle is blue.",
+            "finish": "stop",
+            "draft_timing": {
+              "draft_n": 0,
+              "draft_n_accepted": 0
+            },
+            "ttft_ms": 173.231,
+            "native": {
+              "version": 1,
+              "body_to_sink_ms": 2.451888,
+              "template_render_ms": 0.65213,
+              "history_tokenize_ms": 0.01882,
+              "tokenize_ms": 0.540549,
+              "sink_to_admit_ms": 83.51621899999999,
+              "admit_to_prompt_ready_ms": 86.73602,
+              "disk_wait_ms": 78.66510199999999,
+              "restore_submit_ms": 1.996411,
+              "disk_fetch_ms": 78.591871,
+              "disk_read_ms": 70.604685,
+              "disk_verify_ms": 22.990993,
+              "sink_to_first_token_ms": 170.24841899999998,
+              "preempted_ms": 0.0,
+              "last_token_to_final_usage_ms": 0.40837599999999996
+            },
+            "counter_deltas": {}
+          },
+          "resident-after-disk": {
+            "arm": "baseline",
+            "phase": "restart",
+            "case": "resident-after-disk",
+            "request_sha256": "cb538f5f2aba69c10e3780990eb744b7bcc83556acc64522203f35ea44b70071",
+            "prompt_tokens": 14832,
+            "cached_tokens": 14336,
+            "output_tokens": 11,
+            "ids": [
+              760,
+              20837,
+              369,
+              5983,
+              13,
+              561,
+              12307,
+              369,
+              6105,
+              13,
+              248046
+            ],
+            "text": "The triangle is green. The circle is blue.",
+            "finish": "stop",
+            "draft_timing": {
+              "draft_n": 0,
+              "draft_n_accepted": 0
+            },
+            "ttft_ms": 77.651,
+            "native": {
+              "version": 1,
+              "body_to_sink_ms": 1.7823989999999998,
+              "template_render_ms": 0.469307,
+              "history_tokenize_ms": 0.024170999999999998,
+              "tokenize_ms": 0.063771,
+              "sink_to_admit_ms": 4.756075,
+              "admit_to_prompt_ready_ms": 70.54446399999999,
+              "disk_wait_ms": 0.0,
+              "restore_submit_ms": 0.0,
+              "sink_to_first_token_ms": 75.29150899999999,
+              "preempted_ms": 0.0,
+              "last_token_to_final_usage_ms": 0.64983
+            },
+            "counter_deltas": {}
+          },
+          "cold-after-reset": {
+            "arm": "baseline",
+            "phase": "restart",
+            "case": "cold-after-reset",
+            "request_sha256": "cb538f5f2aba69c10e3780990eb744b7bcc83556acc64522203f35ea44b70071",
+            "prompt_tokens": 14832,
+            "cached_tokens": 0,
+            "output_tokens": 11,
+            "ids": [
+              760,
+              20837,
+              369,
+              5983,
+              13,
+              561,
+              12307,
+              369,
+              6105,
+              13,
+              248046
+            ],
+            "text": "The triangle is green. The circle is blue.",
+            "finish": "stop",
+            "draft_timing": {
+              "draft_n": 15,
+              "draft_n_accepted": 7
+            },
+            "ttft_ms": 1457.131,
+            "native": {
+              "version": 1,
+              "body_to_sink_ms": 1.8995499999999998,
+              "template_render_ms": 0.5522389999999999,
+              "history_tokenize_ms": 0.024499999999999997,
+              "tokenize_ms": 0.055381,
+              "sink_to_admit_ms": 2.449709,
+              "admit_to_prompt_ready_ms": 1452.138696,
+              "disk_wait_ms": 0.0,
+              "restore_submit_ms": 0.0,
+              "sink_to_first_token_ms": 1454.579624,
+              "preempted_ms": 0.0,
+              "last_token_to_final_usage_ms": 1.8429289999999998
+            },
+            "counter_deltas": {
+              "draft_accepted_total": 7,
+              "draft_position_accepted_total.0": 2,
+              "draft_position_accepted_total.1": 2,
+              "draft_position_accepted_total.2": 2,
+              "draft_position_accepted_total.3": 1,
+              "draft_position_reached_total.0": 3,
+              "draft_position_reached_total.1": 2,
+              "draft_position_reached_total.2": 2,
+              "draft_position_reached_total.3": 2,
+              "draft_position_reached_total.4": 1,
+              "draft_tokens_total": 15,
+              "draft_verify_depth_total.5": 3
+            }
+          }
+        },
+        "all_output_ids_match": true,
+        "disk_vs_resident": {
+          "same_tokens": true,
+          "same_finish": true,
+          "first_different_token_1_based": null,
+          "left_id": null,
+          "right_id": null
+        },
+        "disk_vs_cold": {
+          "same_tokens": true,
+          "same_finish": true,
+          "first_different_token_1_based": null,
+          "left_id": null,
+          "right_id": null
+        }
+      },
+      "draft-window": {
+        "matched_warmup": true,
+        "warmups_and_seed_proposed_drafts": 0,
+        "measurements": {
+          "resident-cache": {
+            "arm": "draft-window",
+            "phase": "fresh",
+            "case": "resident-cache",
+            "request_sha256": "cb538f5f2aba69c10e3780990eb744b7bcc83556acc64522203f35ea44b70071",
+            "prompt_tokens": 14832,
+            "cached_tokens": 14336,
+            "output_tokens": 11,
+            "ids": [
+              760,
+              20837,
+              369,
+              5983,
+              13,
+              561,
+              12307,
+              369,
+              6105,
+              13,
+              248046
+            ],
+            "text": "The triangle is green. The circle is blue.",
+            "finish": "stop",
+            "draft_timing": {
+              "draft_n": 17,
+              "draft_n_accepted": 7
+            },
+            "ttft_ms": 79.346,
+            "native": {
+              "version": 1,
+              "body_to_sink_ms": 2.039112,
+              "template_render_ms": 0.6976009999999999,
+              "history_tokenize_ms": 0.03034,
+              "tokenize_ms": 0.06745999999999999,
+              "sink_to_admit_ms": 1.189999,
+              "admit_to_prompt_ready_ms": 75.35598,
+              "disk_wait_ms": 0.0,
+              "restore_submit_ms": 0.0,
+              "sink_to_first_token_ms": 76.53967899999999,
+              "preempted_ms": 0.0,
+              "last_token_to_final_usage_ms": 0.736682
+            },
+            "counter_deltas": {
+              "draft_accepted_total": 4,
+              "draft_position_accepted_total.0": 1,
+              "draft_position_accepted_total.1": 1,
+              "draft_position_accepted_total.2": 1,
+              "draft_position_accepted_total.3": 1,
+              "draft_position_reached_total.0": 2,
+              "draft_position_reached_total.1": 1,
+              "draft_position_reached_total.2": 1,
+              "draft_position_reached_total.3": 1,
+              "draft_position_reached_total.4": 1,
+              "draft_tokens_total": 12,
+              "draft_verify_depth_total.5": 1,
+              "draft_verify_depth_total.7": 1
+            }
+          },
+          "disk-restore": {
+            "arm": "draft-window",
+            "phase": "restart",
+            "case": "disk-restore",
+            "request_sha256": "cb538f5f2aba69c10e3780990eb744b7bcc83556acc64522203f35ea44b70071",
+            "prompt_tokens": 14832,
+            "cached_tokens": 14336,
+            "output_tokens": 11,
+            "ids": [
+              760,
+              20837,
+              369,
+              5983,
+              13,
+              561,
+              12307,
+              369,
+              6105,
+              13,
+              248046
+            ],
+            "text": "The triangle is green. The circle is blue.",
+            "finish": "stop",
+            "draft_timing": {
+              "draft_n": 17,
+              "draft_n_accepted": 7
+            },
+            "ttft_ms": 175.62,
+            "native": {
+              "version": 1,
+              "body_to_sink_ms": 2.421728,
+              "template_render_ms": 0.66394,
+              "history_tokenize_ms": 0.018741,
+              "tokenize_ms": 0.544839,
+              "sink_to_admit_ms": 85.386668,
+              "admit_to_prompt_ready_ms": 87.31599899999999,
+              "disk_wait_ms": 80.58093199999999,
+              "restore_submit_ms": 1.960721,
+              "disk_fetch_ms": 80.42607,
+              "disk_read_ms": 71.789594,
+              "disk_verify_ms": 22.351889,
+              "sink_to_first_token_ms": 172.698927,
+              "preempted_ms": 0.0,
+              "last_token_to_final_usage_ms": 0.45483799999999996
+            },
+            "counter_deltas": {
+              "draft_accepted_total": 4,
+              "draft_position_accepted_total.0": 1,
+              "draft_position_accepted_total.1": 1,
+              "draft_position_accepted_total.2": 1,
+              "draft_position_accepted_total.3": 1,
+              "draft_position_reached_total.0": 2,
+              "draft_position_reached_total.1": 1,
+              "draft_position_reached_total.2": 1,
+              "draft_position_reached_total.3": 1,
+              "draft_position_reached_total.4": 1,
+              "draft_tokens_total": 12,
+              "draft_verify_depth_total.5": 1,
+              "draft_verify_depth_total.7": 1
+            }
+          },
+          "resident-after-disk": {
+            "arm": "draft-window",
+            "phase": "restart",
+            "case": "resident-after-disk",
+            "request_sha256": "cb538f5f2aba69c10e3780990eb744b7bcc83556acc64522203f35ea44b70071",
+            "prompt_tokens": 14832,
+            "cached_tokens": 14336,
+            "output_tokens": 12,
+            "ids": [
+              760,
+              20837,
+              369,
+              5983,
+              13,
+              198,
+              760,
+              12307,
+              369,
+              6105,
+              13,
+              248046
+            ],
+            "text": "The triangle is green.\nThe circle is blue.",
+            "finish": "stop",
+            "draft_timing": {
+              "draft_n": 15,
+              "draft_n_accepted": 8
+            },
+            "ttft_ms": 74.745,
+            "native": {
+              "version": 1,
+              "body_to_sink_ms": 1.819059,
+              "template_render_ms": 0.431087,
+              "history_tokenize_ms": 0.025200999999999998,
+              "tokenize_ms": 0.059240999999999995,
+              "sink_to_admit_ms": 0.769362,
+              "admit_to_prompt_ready_ms": 71.59651,
+              "disk_wait_ms": 0.0,
+              "restore_submit_ms": 0.0,
+              "sink_to_first_token_ms": 72.36245199999999,
+              "preempted_ms": 0.0,
+              "last_token_to_final_usage_ms": 0.375276
+            },
+            "counter_deltas": {
+              "draft_accepted_total": 3,
+              "draft_position_accepted_total.0": 1,
+              "draft_position_accepted_total.1": 1,
+              "draft_position_accepted_total.2": 1,
+              "draft_position_reached_total.0": 2,
+              "draft_position_reached_total.1": 1,
+              "draft_position_reached_total.2": 1,
+              "draft_position_reached_total.3": 1,
+              "draft_tokens_total": 10,
+              "draft_verify_depth_total.5": 2
+            }
+          },
+          "cold-after-reset": {
+            "arm": "draft-window",
+            "phase": "restart",
+            "case": "cold-after-reset",
+            "request_sha256": "cb538f5f2aba69c10e3780990eb744b7bcc83556acc64522203f35ea44b70071",
+            "prompt_tokens": 14832,
+            "cached_tokens": 0,
+            "output_tokens": 11,
+            "ids": [
+              760,
+              20837,
+              369,
+              5983,
+              13,
+              561,
+              12307,
+              369,
+              6105,
+              13,
+              248046
+            ],
+            "text": "The triangle is green. The circle is blue.",
+            "finish": "stop",
+            "draft_timing": {
+              "draft_n": 15,
+              "draft_n_accepted": 7
+            },
+            "ttft_ms": 1473.957,
+            "native": {
+              "version": 1,
+              "body_to_sink_ms": 1.793779,
+              "template_render_ms": 0.531148,
+              "history_tokenize_ms": 0.026511,
+              "tokenize_ms": 0.050751,
+              "sink_to_admit_ms": 13.590974,
+              "admit_to_prompt_ready_ms": 1457.669107,
+              "disk_wait_ms": 0.0,
+              "restore_submit_ms": 0.0,
+              "sink_to_first_token_ms": 1471.2544209999999,
+              "preempted_ms": 0.0,
+              "last_token_to_final_usage_ms": 1.7977679999999998
+            },
+            "counter_deltas": {
+              "draft_accepted_total": 7,
+              "draft_position_accepted_total.0": 2,
+              "draft_position_accepted_total.1": 2,
+              "draft_position_accepted_total.2": 2,
+              "draft_position_accepted_total.3": 1,
+              "draft_position_reached_total.0": 3,
+              "draft_position_reached_total.1": 2,
+              "draft_position_reached_total.2": 2,
+              "draft_position_reached_total.3": 2,
+              "draft_position_reached_total.4": 1,
+              "draft_tokens_total": 15,
+              "draft_verify_depth_total.5": 3
+            }
+          }
+        },
+        "all_output_ids_match": false,
+        "disk_vs_resident": {
+          "same_tokens": true,
+          "same_finish": true,
+          "first_different_token_1_based": null,
+          "left_id": null,
+          "right_id": null
+        },
+        "disk_vs_cold": {
+          "same_tokens": true,
+          "same_finish": true,
+          "first_different_token_1_based": null,
+          "left_id": null,
+          "right_id": null
+        }
+      }
+    },
+    "between_arms": {
+      "resident-cache": {
+        "same_tokens": true,
+        "same_finish": true,
+        "first_different_token_1_based": null,
+        "left_id": null,
+        "right_id": null
+      },
+      "disk-restore": {
+        "same_tokens": true,
+        "same_finish": true,
+        "first_different_token_1_based": null,
+        "left_id": null,
+        "right_id": null
+      },
+      "resident-after-disk": {
+        "same_tokens": false,
+        "same_finish": true,
+        "first_different_token_1_based": 6,
+        "left_id": 561,
+        "right_id": 198
+      },
+      "cold-after-reset": {
+        "same_tokens": true,
+        "same_finish": true,
+        "first_different_token_1_based": null,
+        "left_id": null,
+        "right_id": null
+      }
+    }
+  },
+  "conclusion": "Both disk-restored replies match the full-prefill reference at every token. With draft-window storage, the next resident hit differed only by a newline at token 6 and used a different adaptive draft-depth histogram. The test does not isolate adaptive depth as the cause. Production remains on its original snapshot ABI."
+}

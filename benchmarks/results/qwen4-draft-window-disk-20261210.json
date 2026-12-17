@@ -1,0 +1,126 @@
+{
+  "date_utc": "2026-12-10",
+  "hardware": "AMD Radeon AI PRO R9700",
+  "model": "qwen4-35b-a3b-uncensored",
+  "patch_sha256": "b163c3ab8d4e8e80afeb344f9080fd29552ca8dd81ff666f2a7cac898f5196c8",
+  "artifacts_sha256": {
+    "radiance": "8696619c2b9da42d5ea905019e8e8213d08bf1ee1324b844107c0c6cb5e0ce20",
+    "libr4d.so": "7f5ab9b8d246f010f77f9eeda5918a38aee0126c673237da5f9e52d880213d3c",
+    "qwen4exp_fp8.so": "d18b96dea80b239ec37f3440b4d184ff7fc81b6cd01bec7e6175395604bbfacd",
+    "snapshot_reference": "814e174060312947e9c457c6c0ca4f586b321e83d3e2aa58266a4aa22e73b680"
+  },
+  "method": "Isolated disk tier and three fresh workers. Cold greedy reference, followed by sampled and greedy restarts from the same disk tier. Only synthetic prompts. Both restored requests verified the exact sidecar and journal payload before serving.",
+  "host_tests": {
+    "draft_sidecar_test": "passed",
+    "kvdisk_test": "passed",
+    "mem_test": "passed",
+    "sched_test": "passed"
+  },
+  "residency": "Private qualification only. The previous production release was restored and verified on port 8084.",
+  "results": {
+    "cold_greedy": {
+      "prompt_tokens": 17408,
+      "cached_tokens": 0,
+      "completion_tokens": 96,
+      "ttft_ms": 1745.316,
+      "prompt_ids_sha256": "688cd313d72f32cff072ef1492d41280fd7b50503758522be429b27a2808d731",
+      "ids_sha256": "7c939b962e9e930f9b3084a55cf7124557ed8dd6b9d1ac49f4f687bae7d0aa72",
+      "counter_delta": {
+        "vllm:generation_tokens_total": 96,
+        "radiance:draft_accepted_total": 42,
+        "radiance:draft_tokens_total": 371,
+        "vllm:prefix_cache_queries_total": 17408,
+        "radiance:prefix_disk_verify_failures_total": 0,
+        "radiance:draft_refill_tokens_total": 0,
+        "radiance:draft_reach_declined_steps_total": 0,
+        "vllm:prefix_cache_hits_total": 0,
+        "radiance:prefix_disk_reads_total": 0
+      },
+      "checks": {
+        "exact_prompt_tokens": true,
+        "only_one_request": true,
+        "cache_counter_matches_usage": true,
+        "nontrivial_output": true,
+        "cold_greedy_reference": true,
+        "sidecar_committed": true
+      },
+      "fresh_tokens": 17408
+    },
+    "restarted_sampled": {
+      "prompt_tokens": 17408,
+      "cached_tokens": 16384,
+      "completion_tokens": 96,
+      "ttft_ms": 267.485,
+      "prompt_ids_sha256": "688cd313d72f32cff072ef1492d41280fd7b50503758522be429b27a2808d731",
+      "ids_sha256": "406f7e7ee5e08fc3b7f572e4200ef7dc6653ead10348faa635471f0d51c6f883",
+      "counter_delta": {
+        "radiance:prefix_disk_verify_failures_total": 0,
+        "vllm:prefix_cache_hits_total": 16384,
+        "vllm:prefix_cache_queries_total": 17408,
+        "vllm:generation_tokens_total": 96,
+        "radiance:prefix_disk_reads_total": 4097,
+        "radiance:draft_reach_declined_steps_total": 0,
+        "radiance:draft_refill_tokens_total": 0,
+        "radiance:draft_accepted_total": 36,
+        "radiance:draft_tokens_total": 155
+      },
+      "checks": {
+        "exact_prompt_tokens": true,
+        "only_one_request": true,
+        "cache_counter_matches_usage": true,
+        "nontrivial_output": true,
+        "sidecar_survived_restart": true,
+        "exact_disk_checkpoint": true,
+        "verified_disk_read": true,
+        "drafted": true,
+        "no_reach_declines": true,
+        "no_refill": true
+      },
+      "fresh_tokens": 1024
+    },
+    "restarted_greedy": {
+      "prompt_tokens": 17408,
+      "cached_tokens": 16384,
+      "completion_tokens": 96,
+      "ttft_ms": 269.828,
+      "prompt_ids_sha256": "688cd313d72f32cff072ef1492d41280fd7b50503758522be429b27a2808d731",
+      "ids_sha256": "7c939b962e9e930f9b3084a55cf7124557ed8dd6b9d1ac49f4f687bae7d0aa72",
+      "counter_delta": {
+        "radiance:prefix_disk_verify_failures_total": 0,
+        "radiance:draft_accepted_total": 42,
+        "radiance:draft_refill_tokens_total": 0,
+        "radiance:prefix_disk_reads_total": 4097,
+        "vllm:prefix_cache_hits_total": 16384,
+        "radiance:draft_tokens_total": 371,
+        "vllm:generation_tokens_total": 96,
+        "vllm:prefix_cache_queries_total": 17408,
+        "radiance:draft_reach_declined_steps_total": 0
+      },
+      "checks": {
+        "exact_prompt_tokens": true,
+        "only_one_request": true,
+        "cache_counter_matches_usage": true,
+        "nontrivial_output": true,
+        "sidecar_survived_restart": true,
+        "exact_disk_checkpoint": true,
+        "verified_disk_read": true,
+        "drafted": true,
+        "no_reach_declines": true,
+        "no_refill": true,
+        "greedy_ids_match": true
+      },
+      "fresh_tokens": 1024
+    }
+  },
+  "sidecar": {
+    "basename": "21ecced33fbf719d5cfe69b41f2f58fa.draft",
+    "position": 16384,
+    "payload_bytes": 5366400,
+    "file_sha256": "839711ea762ddfec0141cdf46d65096015e408fdf23ce8b9d0cc6c266495ceb2",
+    "fingerprint": "bfa1a6e318627dd930bcda654b6a31253c656648a14ef5464772ccaf63b04f71",
+    "checkpoint_epoch": 5,
+    "checkpoint_crc32c": 2980511194,
+    "payload_crc32c": 202999782
+  },
+  "production_fingerprint_prefix": "bfa1a6e31862"
+}
