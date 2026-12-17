@@ -1,0 +1,58 @@
+{
+  "build": {
+    "profile": "production",
+    "source_revision": "fb0b4a3cfdf4f810592f1bdb3d02dd1f10fa8949",
+    "image": "e97f9da052d59a3e36958dfab4c6e2111372786810eaba317305884c8fba37c9",
+    "gpu_arch": "gfx1201",
+    "compiler": "AMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git d6f6cb691863e9258034ab48c1dfce21689d5606)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /opt/rocm/core-10.1/lib/llvm/bin\nConfiguration file: /opt/rocm/core-10.1/lib/llvm/bin/clang++.cfg",
+    "targets": [
+      "libr4d",
+      "qwen4exp_fp8",
+      "radiance",
+      "libref",
+      "libgeneric"
+    ],
+    "plugin_runtime": null,
+    "binaries": {
+      "libgeneric.so": "42497a39bb63499041aa38f1b4a5e7d59b3edfc1be80b955fde1ca481e9c9a4e",
+      "libr4d.so": "899a2c3313a993aded3758a2c425bc7e94c12cf52ab41c3eeda4dc9d1d821096",
+      "libref.so": "fcdd299b0d926aeb19a90877a763b7ace8fb2f94f09dd88aad3bb1112f6415c3",
+      "libsqlite3.so.0": "85265a9d4afca6f4b325ceb078b669c754fb881abed4cafe91ccebe9d625d975",
+      "qwen4exp_fp8.so": "08d8af27540a9aa7c17aa06a6bffebcf26191a34e7fb53073477ec28b5a5a5e1",
+      "radiance": "dc90f920297f4ff1e28437fa6ea2551f88ef746336ed0a11ef4d456a6b94c28f"
+    },
+    "patches": {
+      "native.patch": "9788b96661ed355dc03f825d75795f5c7055b24dd411e963fc476848e8bfae7b",
+      "response-end-kernels.patch": "830dfb4c2c28521d48a25748c1992a56c4f4bd4a83696dd4162115d826b1da86",
+      "chat-snapshots.patch": "6ec7660080711a51416977c0f1906453b1797ef8e37c44c26273cdf2944914df",
+      "pi-protocol.patch": "972069d5baaed6a70fbf975435d18b949c3ccabe035f346ff52e8de49135b3bd",
+      "qualification.patch": "b8b03e85215f49ac3281ed27e599cdb00f0e3c76b823b0d108e5158c05fc0fbe"
+    },
+    "patch_evidence": "verified against baseline",
+    "cmake_cache": "40bb9cf947a5c7b4ca440e62b998108e4495d9afe823d76243fa8acea5de0042"
+  },
+  "release": "radiance-2.10.1-dc90f920297f4ff1",
+  "previous_release": "chat-traffic-52138b656ef4620a",
+  "previous_unit_sha256": "0a7b6327129dcfb7022a3d9a4b670838501ea6c488ee29ed492d3f4a7c3cd450",
+  "rollback_pool": "/mnt/ai-nvme/llm/qwen/snapshots/qwen4/chat-snapshots-c802a6df3f681fc1",
+  "tier_path": "/mnt/ai-nvme/llm/qwen/snapshots/qwen4/radiance-2.10.1-dc90f920297f4ff1",
+  "verified_live_unit_sha256": "92dc85dcf59b041a89b574807703b6de33d49ee11ca592547fbe69ca344fbb10",
+  "qwen4_deployed_manifest_sha256": "a047b82e6de54d87dddb6cc1b96c1d7aa7a5748fb4465e0f86b2aae796693727",
+  "deployment_id": "834007ff8760fd01f66dc8a1a619b070f2aa74596137ecff15450bc6bbb87fa2",
+  "fingerprint": "06cf94baf2b056ccbf1038c7daa17f7616fc304173060ddf07ff84e9a8e81e65",
+  "build_manifest_sha256": "fc40091585a505310bfe4be3105b869e890ecb90b3da8ca2e30f49bceb7aef28",
+  "qwen4_runtime": "/mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/radiance-2.10.1-dc90f920297f4ff1",
+  "qwen4_service": "/mnt/ai-nvme/llm/qwen/services/qwen4/releases/radiance-2.10.1-dc90f920297f4ff1",
+  "keep_free_gib": 24,
+  "store_budget_gib": null,
+  "verification": "qwen4-upstream-20261217.json",
+  "hashes": {
+    "radiance": "dc90f920297f4ff1e28437fa6ea2551f88ef746336ed0a11ef4d456a6b94c28f",
+    "libr4d.so": "899a2c3313a993aded3758a2c425bc7e94c12cf52ab41c3eeda4dc9d1d821096",
+    "qwen4exp_fp8.so": "08d8af27540a9aa7c17aa06a6bffebcf26191a34e7fb53073477ec28b5a5a5e1",
+    "libref.so": "fcdd299b0d926aeb19a90877a763b7ace8fb2f94f09dd88aad3bb1112f6415c3",
+    "libgeneric.so": "42497a39bb63499041aa38f1b4a5e7d59b3edfc1be80b955fde1ca481e9c9a4e",
+    "libsqlite3.so.0": "85265a9d4afca6f4b325ceb078b669c754fb881abed4cafe91ccebe9d625d975",
+    "radiance.yaml": "d09e34417aa8e1603be7be6b5d4afdc593aac9533dcfb8305fa5399a88aa76f3"
+  }
+}
