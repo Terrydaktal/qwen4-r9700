@@ -1,0 +1,461 @@
+--- a/libr4d/r4d_gdn_recurrent_prefill_k128.hip
++++ b/libr4d/r4d_gdn_recurrent_prefill_k128.hip
+@@ -50,10 +50,11 @@
+     }
+ };
+ 
+-template <typename W, bool Overlap>
+-__global__ __launch_bounds__(Overlap ? 512 : 256) void recurrent_prefill(Prefill a) {
++// Preserve the specialization used by previously qualified short requests.
++template <typename W, bool Pipelined>
++__global__ __launch_bounds__(256) void recurrent_prefill(Prefill a) {
++    static_assert(!Pipelined);
+     const int n = blockIdx.x, hv = blockIdx.y, hk = hv / (a.H / a.Hg);
+-    const bool producer = Overlap && threadIdx.x >= 256;
+     const int lane = threadIdx.x & 255, row = lane >> 1, col = (lane & 1) * halfK;
+     const int cs = a.ci[n * a.cip], ss = a.si[n * a.sip], begin = a.cu[n], end = a.cu[n + 1];
+     if (cs < 0 || ss < 0 || begin == end)
+@@ -62,48 +63,26 @@
+     const int qkc = (lane < K ? hk : a.Hg + hk) * K + lane % K;
+     const int vc = (2 * a.Hg + hv) * K + lane;
+     Tap<W> qkt, vt;
+-    if (!Overlap || producer)
+-        qkt.load(a, qkc, cs, warm);
+-    if ((!Overlap || producer) && lane < K)
++    qkt.load(a, qkc, cs, warm);
++    if (lane < K)
+         vt.load(a, vc, cs, warm);
+ 
+     float *state = a.state + (long)ss * a.sp + hv * a.sh + row * K + col;
+     float h[halfK];
+ #pragma unroll
+     for (int j = 0; j < halfK; ++j)
+-        h[j] = !producer && warm ? state[j] : 0.0f;
+-    // Short launches execute the four stages on eight waves. Longer launches
+-    // dedicate eight additional waves to preparing the next tile while the first
+-    // eight update the current state. Both schedules share the same arithmetic.
+-    constexpr int B = Overlap ? 16 : 8;
+-    constexpr int banks = Overlap ? 2 : 1;
+-    __shared__ __align__(16) bf taps[banks][B][2 * K], vals[banks][B][K];
+-    __shared__ float scales[banks][B][2], decay[banks][B], beta[banks][B], outputs[B][K], rms[B][8];
++        h[j] = warm ? state[j] : 0.0f;
++    constexpr int B = 8;
++    __shared__ __align__(16) bf taps[B][2 * K], vals[B][K];
++    __shared__ float scales[B][2], decay[B], beta[B], outputs[B][K], rms[B][8];
+     const float A = __expf(a.alog[hv]), dt = a.dt[hv];
+ 
+-    auto prepare_inputs = [&](int base, int count, int next) __attribute__((always_inline)) {
+-        if (Overlap && count == B) {
+-            bf raw_qk[B], raw_v[B];
+-#pragma unroll
+-            for (int b = 0; b < B; ++b) {
+-                const bf *raw = a.x + (long)(base + b) * a.xp;
+-                raw_qk[b] = raw[qkc];
+-                if (lane < K)
+-                    raw_v[b] = raw[vc];
+-            }
+-#pragma unroll
+-            for (int b = 0; b < B; ++b) {
+-                taps[next][b][lane] = qkt.step(raw_qk[b]);
+-                if (lane < K)
+-                    vals[next][b][lane] = vt.step(raw_v[b]);
+-            }
+-        } else {
+-            for (int b = 0; b < count; ++b) {
+-                const bf *x = a.x + (long)(base + b) * a.xp;
+-                taps[next][b][lane] = qkt.step(x[qkc]);
+-                if (lane < K)
+-                    vals[next][b][lane] = vt.step(x[vc]);
+-            }
++    auto prepare_inputs = [&](int base, int count) __attribute__((always_inline)) {
++        for (int b = 0; b < count; ++b) {
++            const bf *x = a.x + (long)(base + b) * a.xp;
++            taps[b][lane] = qkt.step(x[qkc]);
++            if (lane < K)
++                vals[b][lane] = vt.step(x[vc]);
+         }
+         if (lane < count) {
+             const long idx = (long)(base + lane) * a.abp + hv;
+@@ -111,23 +90,23 @@
+             const float soft = ra > a.threshold ? ra
+                                : ra > 0.0f      ? ra + __logf(1.0f + __expf(-ra))
+                                                 : __logf(1.0f + __expf(ra));
+-            decay[next][lane] = __expf(-A * soft);
+-            beta[next][lane] = 1.0f / (1.0f + __expf(-bf2f(a.b[idx])));
+-        }
+-    };
+-    auto update_rows = [&](int count, int current) __attribute__((always_inline)) {
++            decay[lane] = __expf(-A * soft);
++            beta[lane] = 1.0f / (1.0f + __expf(-bf2f(a.b[idx])));
++        }
++    };
++    auto update_rows = [&](int count) __attribute__((always_inline)) {
+         for (int b = 0; b < count; ++b) {
+-            const float qs = scales[current][b][0], ks = scales[current][b][1], eg = decay[current][b];
++            const float qs = scales[b][0], ks = scales[b][1], eg = decay[b];
+             float qq[halfK], kk[halfK], dot = 0.0f;
+ #pragma unroll
+             for (int j = 0; j < halfK; ++j) {
+-                qq[j] = bf2f(taps[current][b][col + j]) * qs;
+-                kk[j] = bf2f(taps[current][b][K + col + j]) * ks;
++                qq[j] = bf2f(taps[b][col + j]) * qs;
++                kk[j] = bf2f(taps[b][K + col + j]) * ks;
+                 h[j] *= eg;
+                 dot += h[j] * kk[j];
+             }
+             dot += r4d_xor_lane<1>(dot);
+-            const float u = (bf2f(vals[current][b][row]) - dot) * beta[current][b];
++            const float u = (bf2f(vals[b][row]) - dot) * beta[b];
+             float on = 0.0f;
+ #pragma unroll
+             for (int j = 0; j < halfK; ++j) {
+@@ -147,20 +126,20 @@
+                 rms[b][lane >> 5] = s;
+         }
+     };
+-    auto normalize_qk = [&](int count, int next) __attribute__((always_inline)) {
++    auto normalize_qk = [&](int count) __attribute__((always_inline)) {
+         if (lane < 2 * count) {
+             float sq = 0.0f, sk = 0.0f;
+ #pragma unroll
+             for (int j = 0; j < halfK; ++j) {
+-                float q = bf2f(taps[next][lane >> 1][col + j]), k = bf2f(taps[next][lane >> 1][K + col + j]);
++                float q = bf2f(taps[lane >> 1][col + j]), k = bf2f(taps[lane >> 1][K + col + j]);
+                 sq += q * q;
+                 sk += k * k;
+             }
+             sq += r4d_xor_lane<1>(sq);
+             sk += r4d_xor_lane<1>(sk);
+             if (!(lane & 1)) {
+-                scales[next][lane >> 1][0] = __frsqrt_rn(sq + 1e-6f) * a.scale;
+-                scales[next][lane >> 1][1] = __frsqrt_rn(sk + 1e-6f);
++                scales[lane >> 1][0] = __frsqrt_rn(sq + 1e-6f) * a.scale;
++                scales[lane >> 1][1] = __frsqrt_rn(sk + 1e-6f);
+             }
+         }
+     };
+@@ -181,36 +160,191 @@
+             }
+         }
+     };
+-    if constexpr (Overlap) {
+-        int current = 0;
+-        for (long tile = (long)begin - B; tile < end; tile += B, current ^= 1) {
+-            const int next = current ^ 1;
+-            const long ahead = tile + B;
+-            if (producer && ahead < end)
+-                prepare_inputs(int(ahead), min(B, end - int(ahead)), next);
+-            else if (!producer && tile >= begin)
+-                update_rows(min(B, end - int(tile)), current);
+-            __syncthreads();
+-            if (producer && ahead < end)
+-                normalize_qk(min(B, end - int(ahead)), next);
+-            else if (!producer && tile >= begin)
+-                write_outputs(int(tile), min(B, end - int(tile)));
+-            __syncthreads();
+-        }
+-    } else {
+-        for (long tile = begin; tile < end; tile += B) {
+-            const int count = min(B, end - int(tile));
+-            prepare_inputs(int(tile), count, 0);
+-            __syncthreads();
+-            normalize_qk(count, 0);
+-            __syncthreads();
+-            update_rows(count, 0);
+-            __syncthreads();
+-            write_outputs(int(tile), count);
+-            __syncthreads();
+-        }
+-    }
+-    if (!producer) {
++    for (long tile = begin; tile < end; tile += B) {
++        const int count = min(B, end - int(tile));
++        prepare_inputs(int(tile), count);
++        __syncthreads();
++        normalize_qk(count);
++        __syncthreads();
++        update_rows(count);
++        __syncthreads();
++        write_outputs(int(tile), count);
++        __syncthreads();
++    }
++#pragma unroll
++    for (int j = 0; j < halfK; ++j)
++        state[j] = h[j];
++}
++
++template <typename W>
++__global__ __launch_bounds__(640) void tile_pipeline(Prefill a) {
++    const int n = blockIdx.x, hv = blockIdx.y, hk = hv / (a.H / a.Hg);
++    const bool consumer = threadIdx.x < 256;
++    const bool producer = !consumer && threadIdx.x < 384;
++    const int lane = consumer ? threadIdx.x : producer ? threadIdx.x - 256 : threadIdx.x - 384;
++    const int row = lane >> 1, col = (lane & 1) * halfK;
++    const int cs = a.ci[n * a.cip], ss = a.si[n * a.sip], begin = a.cu[n], end = a.cu[n + 1];
++    if (cs < 0 || ss < 0 || begin == end)
++        return;
++    const bool warm = a.warm[n] > 0;
++    const int qkc = (lane < K ? hk : a.Hg + hk) * K + lane % K;
++    const int vc = (2 * a.Hg + hv) * K + lane;
++    Tap<W> qt, kt, vt;
++    if (producer)
++        kt.load(a, qkc + a.Hg * K, cs, warm);
++    if (producer)
++        qt.load(a, qkc, cs, warm);
++    if (producer && lane < K)
++        vt.load(a, vc, cs, warm);
++
++    float *state = a.state + (long)ss * a.sp + hv * a.sh + row * K + col;
++    float h[halfK];
++#pragma unroll
++    for (int j = 0; j < halfK; ++j)
++        h[j] = consumer && warm ? state[j] : 0.0f;
++    // Convolution leads normalized Q/K by one tile and the state update by two.
++    // Values and gates cross two barriers, so they have a three-tile ring. The
++    // remaining arrays only cross one barrier and use alternating banks.
++    constexpr int B = 12;
++    __shared__ __align__(16) bf taps[2][B][2 * K], vals[3][B][K];
++    __shared__ __align__(16) float scaled[2][B][2 * K + 16];
++    __shared__ float decay[3][B], beta[3][B], outputs[2][B][K], rms[2][B][8];
++    const float A = __expf(a.alog[hv]), dt = a.dt[hv];
++
++    auto prepare_inputs = [&](int base, int count, int tap_bank, int value_bank) __attribute__((always_inline)) {
++        if (count == B) {
++            bf raw_q[B], raw_k[B], raw_v[B];
++#pragma unroll
++            for (int b = 0; b < B; ++b) {
++                const bf *raw = a.x + (long)(base + b) * a.xp;
++                raw_q[b] = raw[qkc];
++                raw_k[b] = raw[qkc + a.Hg * K];
++                if (lane < K)
++                    raw_v[b] = raw[vc];
++            }
++#pragma unroll
++            for (int b = 0; b < B; ++b) {
++                taps[tap_bank][b][lane] = qt.step(raw_q[b]);
++                taps[tap_bank][b][K + lane] = kt.step(raw_k[b]);
++                if (lane < K)
++                    vals[value_bank][b][lane] = vt.step(raw_v[b]);
++            }
++        } else {
++            for (int b = 0; b < count; ++b) {
++                const bf *x = a.x + (long)(base + b) * a.xp;
++                taps[tap_bank][b][lane] = qt.step(x[qkc]);
++                taps[tap_bank][b][K + lane] = kt.step(x[qkc + a.Hg * K]);
++                if (lane < K)
++                    vals[value_bank][b][lane] = vt.step(x[vc]);
++            }
++        }
++        if (lane < count) {
++            const long idx = (long)(base + lane) * a.abp + hv;
++            const float ra = bf2f(a.a[idx]) + dt;
++            const float soft = ra > a.threshold ? ra
++                               : ra > 0.0f      ? ra + __logf(1.0f + __expf(-ra))
++                                                : __logf(1.0f + __expf(ra));
++            decay[value_bank][lane] = __expf(-A * soft);
++            beta[value_bank][lane] = 1.0f / (1.0f + __expf(-bf2f(a.b[idx])));
++        }
++    };
++    auto update_rows = [&](int count, int current, int value_bank) __attribute__((always_inline)) {
++        for (int b = 0; b < count; ++b) {
++            const float eg = decay[value_bank][b];
++            float qq[halfK], kk[halfK], dot = 0.0f;
++#pragma unroll
++            for (int j = 0; j < halfK; ++j) {
++                qq[j] = scaled[current][b][col + (col / halfK) * 4 + j];
++                kk[j] = scaled[current][b][K + col + ((K + col) / halfK) * 4 + j];
++                h[j] *= eg;
++                dot += h[j] * kk[j];
++            }
++            dot += r4d_xor_lane<1>(dot);
++            const float u = (bf2f(vals[value_bank][b][row]) - dot) * beta[value_bank][b];
++            float on = 0.0f;
++#pragma unroll
++            for (int j = 0; j < halfK; ++j) {
++                h[j] += u * kk[j];
++                on += h[j] * qq[j];
++            }
++            on += r4d_xor_lane<1>(on);
++            if (!(lane & 1))
++                outputs[current][b][row] = on;
++            float s = (lane & 1) ? 0.0f : on * on;
++            s += r4d_xor_lane<16>(s);
++            s += r4d_xor_lane<8>(s);
++            s += r4d_xor_lane<4>(s);
++            s += r4d_xor_lane<2>(s);
++            s += r4d_xor_lane<1>(s);
++            if (!(lane & 31))
++                rms[current][b][lane >> 5] = s;
++        }
++    };
++    auto normalize_qk = [&](int count, int next) __attribute__((always_inline)) {
++        // Sixteen lanes own each token. For each Q/K half, four lanes
++        // reproduce the canonical 64-term norm and each writes 16 columns.
++        for (int token = lane >> 4; token < count; token += 16) {
++            const int offset = (lane & 3) * halfK;
++            const int share = ((lane >> 2) & 3) * 16;
++            float sq = 0.0f;
++#pragma unroll
++            for (int j = 0; j < halfK; ++j) {
++                const float x = bf2f(taps[next][token][offset + j]);
++                sq += x * x;
++            }
++            sq += r4d_xor_lane<1>(sq);
++            const float inv = __frsqrt_rn(sq + 1e-6f);
++            const float scale = (lane & 2) ? inv : inv * a.scale;
++#pragma unroll
++            for (int j = 0; j < 16; ++j) {
++                const int col = offset + share + j;
++                scaled[next][token][col + (col / halfK) * 4] = bf2f(taps[next][token][col]) * scale;
++            }
++        }
++    };
++    auto write_outputs = [&](int base, int count, int current) __attribute__((always_inline)) {
++        for (int b = lane >> 5; b < count; b += 8) {
++            float sum = 0.0f;
++#pragma unroll
++            for (int w = 0; w < 8; ++w)
++                sum += rms[current][b][w];
++            const float inv = __frsqrt_rn(sum * (1.0f / K) + a.eps);
++#pragma unroll
++            for (int v = lane & 31; v < K; v += 32) {
++                const float z = bf2f(a.z[(long)(base + b) * a.zp + hv * K + v]);
++                const float sigmoid = 1.0f / (1.0f + __expf(-z));
++                float on = outputs[current][b][v];
++                on *= inv * a.norm[v] * (a.act ? sigmoid : z * sigmoid);
++                a.out[((long)(base + b) * a.H + hv) * K + v] = f2bf(on);
++            }
++        }
++    };
++    const int tiles = (int)(((long)end - begin + B - 1) / B);
++    // Stagger the convolution, normalization and recurrent output across
++    // neighboring tiles. The single barrier hands each stage to its successor.
++    for (int cycle = 0; cycle < tiles + 3; ++cycle) {
++        const int prep = cycle, norm_tile = cycle - 1, update = cycle - 2, finish = cycle - 3;
++        if (producer) {
++            if (prep < tiles) {
++                const int token = begin + prep * B;
++                prepare_inputs(token, min(B, end - token), prep & 1, prep % 3);
++            }
++        } else if (consumer) {
++            if (update >= 0 && update < tiles)
++                update_rows(min(B, end - (begin + update * B)), update & 1, update % 3);
++        } else {
++            if (norm_tile >= 0 && norm_tile < tiles) {
++                const int token = begin + norm_tile * B;
++                normalize_qk(min(B, end - token), norm_tile & 1);
++            }
++            if (finish >= 0) {
++                const int token = begin + finish * B;
++                write_outputs(token, min(B, end - token), finish & 1);
++            }
++        }
++        __syncthreads();
++    }
++    if (consumer) {
+ #pragma unroll
+         for (int j = 0; j < halfK; ++j)
+             state[j] = h[j];
+@@ -221,7 +355,7 @@
+ void launch_recurrent(Prefill p, int sequences, int heads, bool overlap, hipStream_t stream) {
+     const dim3 grid(sequences, heads);
+     if (overlap)
+-        hipLaunchKernelGGL((recurrent_prefill<W, true>), grid, dim3(512), 0, stream, p);
++        hipLaunchKernelGGL((tile_pipeline<W>), grid, dim3(640), 0, stream, p);
+     else
+         hipLaunchKernelGGL((recurrent_prefill<W, false>), grid, dim3(256), 0, stream, p);
+ }
+@@ -333,7 +467,7 @@
+               (float)r4d_getf(args, "scale", 1),
+               (float)r4d_getf(args, "eps", 0),
+               (float)r4d_getf(args, "softplus_thr", 20)};
+-    // The first full sixteen-token tile amortizes the additional producer waves.
++    // Use the compact short schedule until the pipeline fill cost amortizes.
+     const bool overlap = rows >= 16;
+     if (w->dtype == RAD_F32)
+         launch_recurrent<float>(p, N, H, overlap, (hipStream_t)stream);
+--- a/libr4d/r4d_moe_iqr.hip
++++ b/libr4d/r4d_moe_iqr.hip
+@@ -287,7 +287,12 @@
+     auto red = [&](uint32_t w) { return (float*)(s_tr + w * kTrBytes); };
+     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
+     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
+-    const uint32_t ycol0 = blockIdx.y * kCols;
++    // On the large Qwen4 packed grid, adjacent workgroups read the same
++    // expert's activation rows for consecutive output columns.
++    const bool columns_first = PK && (mode & 32u);
++    const uint32_t entry = columns_first ? blockIdx.y : blockIdx.x;
++    const uint32_t cols = columns_first ? blockIdx.x : blockIdx.y;
++    const uint32_t ycol0 = cols * kCols;
+     /* Rows [ra, rb) of the block's columns, zeroed: dropped slots, which no run owns. */
+     auto zero_rows = [&](uint32_t ra, uint32_t rb) {
+         for (uint32_t x = tid; x < (rb - ra) * kCols; x += NTHR)
+@@ -297,9 +302,9 @@
+     /* ---- the block's run: expert e, sorted rows [rs, re). */
+     uint32_t e, rs, re;
+     if constexpr (MAP) {
+-        if (blockIdx.x >= map[0]) return;
+-        e = map[1 + 2 * blockIdx.x];
+-        rs = map[2 + 2 * blockIdx.x];
++        if (entry >= map[0]) return;
++        e = map[1 + 2 * entry];
++        rs = map[2 + 2 * entry];
+         if (e == kTail) {
+             zero_rows(rs, rs + kRows * NT < T ? rs + kRows * NT : T);
+             return;
+@@ -602,7 +607,7 @@
+     /* A wave whose tile is all of its K (KW 1) takes TPW tiles in turn: the run search and the
+      * rows above are paid once for them, which a narrow-K projection (two or three units a tile)
+      * otherwise pays as a third of its work. */
+-    for (uint32_t tw = 0; tw < TPW; ++tw) tile((blockIdx.y * RTB + rtb) * TPW + tw);
++    for (uint32_t tw = 0; tw < TPW; ++tw) tile((cols * RTB + rtb) * TPW + tw);
+ }
+ 
+ /* The kernel around the body, whose blocks return where their work ends: CH `r4dchain` is the
+@@ -847,12 +852,14 @@
+     if (g.map && g.packed) {
+         /* the packed map's grid, the one form built with it (see moe_iqr_launch) */
+         rc = R4D_NO(RAD_E_UNSUPPORTED);
+-        if constexpr (F::B == 4 && F::L == 16)
++        if constexpr (F::B == 4 && F::L == 16) {
++            const dim3 grid = (g.mode & 32u) ? dim3(g.N / 64u, g.gx) : dim3(g.gx, g.N / 64u);
+             rc = R4D_EMIT(stream, (moe_iqr_kernel<F, 1u, 4u, true, kPackTiles, 1u, R4dUnchained, true>),
+-                          dim3(g.gx, g.N / 64u), dim3(4u * kWave), 0, g.x, g.xs, g.c[0], g.c[1],
++                          grid, dim3(4u * kWave), 0, g.x, g.xs, g.c[0], g.c[1],
+                           g.c[2], g.c[3], g.sorted, g.off, g.y, (const uint32_t*)g.map, g.T,
+                           g.N / (g.mode >> 8), g.n_expert, g.inv_k, g.x_ld, g.xs_ld, g.y_ld, g.mode,
+                           g.run_tiles, g.inv_ft);
++        }
+     }
+     else if (g.map)                R4D_MOEIQR_GO(1u, 4u, true, kMapTiles, 1u);
+     else if (dot_wide && rtb2)     R4D_MOEIQR_PAIRS(4u, 2u);
+@@ -1009,7 +1016,16 @@
+         /* A split takes the packed map whatever the rows: its entries carry their row counts, and
+          * its bytes are the run map's. */
+         const bool split_on = split && split->data && split->dtype == RAD_I32;
+-        const long long capp = split_on ? pack_cap_split(T, n_expert) : pack_cap(T, n_expert);
++        const bool qwen4_packed = canonical && n_expert == 256 && top_k == 8 && T >= 8192 &&
++            ((!a_sorted && parts == 2 && N == 1024 && K == 2048) ||
++             ( a_sorted && parts == 1 && N == 2048 && K == 512));
++        if (qwen4_packed) g.mode |= 32u;
++        // Canonical mode uses the same ordered WMMA dot for every row. A
++        // checkpoint or a one/two-row remainder need not decode the expert a
++        // second time. One partial entry per expert and one dropped-row tail
++        // bound the number of blocks above the number of full entries.
++        const long long capp = qwen4_packed ? n_expert + T / (kRows * kPackTiles) + 1
++                                         : (split_on ? pack_cap_split(T, n_expert) : pack_cap(T, n_expert));
+         g.packed = fm.bits == 4 && fm.L == 16 &&
+                    (split_on || (pin ? pin == kPackTiles : T >= kPackMinRowsPerExpert * n_expert)) &&
+                    (unsigned long long)M * (unsigned long long)a_ld + (unsigned long long)K <
+@@ -1020,8 +1036,9 @@
+         if (g.packed) {
+             cap = capp;
+             rc = R4D_EMIT(stream, moe_iqr_packmap_kernel, dim3(1), dim3(256), 0, g.off, g.n_expert,
+-                          g.T, kRows * kMapTiles, kRows * kPackTiles, (uint32_t)cap, g.map, g.sorted,
+-                          split_on ? (const int32_t*)split->data : nullptr, (uint32_t)top_k);
++                          g.T, qwen4_packed ? 1u : kRows * kMapTiles, kRows * kPackTiles,
++                          (uint32_t)cap, g.map, g.sorted,
++                          split_on && !qwen4_packed ? (const int32_t*)split->data : nullptr, (uint32_t)top_k);
+         } else {
+             rc = r4d_moe_blockmap_emit(stream, g.off, g.n_expert, g.T, kRows * kMapTiles,
+                                        (uint32_t)cap, g.map);

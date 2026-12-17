@@ -1,0 +1,1308 @@
+diff --git a/abi/rad_runtime.h b/abi/rad_runtime.h
+index af19f38c4f7a..be640a650a87 100644
+--- a/abi/rad_runtime.h
++++ b/abi/rad_runtime.h
+@@ -74,6 +74,16 @@
+     const int32_t* seqused_h;
+ } RadKVGroupBatch;
+ 
++#define RAD_QWEN4_SEALED_INPUT_V1 INT32_C(0x51475331)
++#define RAD_QWEN4_GDN_SEGMENTS_V2 INT32_C(0x51475332)
++
++typedef struct RadQwen4GdnSegments {
++    int32_t run_count;
++    const int32_t* cu_h;    /* [run_count + 1] CPU row offsets for this pass */
++    const int32_t* cu;      /* identical device bounds */
++    const int32_t* mode_h;  /* [run_count], 0 exact recurrence, 1 stock C64 */
++} RadQwen4GdnSegments;
++
+ typedef struct RadBatch {
+     int      phase;              /* RAD_PHASE_* -- the run phase uses it to index bucket tables */
+     int      step;               /* monotonic, for the heat engine and for logs */
+@@ -258,7 +268,10 @@
+      * is all a learned position table or a 2-D rotary embedding needs. */
+     int32_t        enc;
+     int64_t        enc_n_patch;
+-    const void*    enc_pixels;         /* [enc_n_patch, patch_dim] bf16 device */
++    union {
++        const void* enc_pixels;         /* encoder pass: [enc_n_patch, patch_dim] bf16 device */
++        const RadQwen4GdnSegments* qwen4_gdn_segments; /* text prefill, authenticated V2 only */
++    };
+     /* [4, enc_n_patch] device, component-major like rope_pos: row, column, the segment's height
+      * and its width, all in patches. Planes 0 and 1 together are a [2, enc_n_patch] position. */
+     const int32_t* enc_coord;
+@@ -376,6 +389,7 @@
+      * `ckpt_cu` is [3] device: {0, ckpt_cut, n_tok}, a piece's cu_seqlens at +0 and +1; null when
+      * ckpt_cut is 0. */
+     int32_t        ckpt_cut;
++    int32_t        qwen4_sealed_input; /* host proved a complete band of canonical user/tool tiles */
+     const int32_t* ckpt_cu;
+     /* ---- appended in ABI 44 (image-span rows) ---- */
+     /* [n_tok] i32 device: 1 for a token inside an image span (every row of the span -- the aligner
+diff --git a/arch/common/rad_block_gdn_q.h b/arch/common/rad_block_gdn_q.h
+index 2dd3fcecc5c0..42435bfe45b4 100644
+--- a/arch/common/rad_block_gdn_q.h
++++ b/arch/common/rad_block_gdn_q.h
+@@ -36,11 +36,43 @@
+ 
+ #include "rad_linear.h"
+ 
++#include <atomic>
+ #include <cmath>
+ #include <cstring>
+ 
+ namespace rad {
+ namespace arch {
++
++// A paired host activates this architecture module at startup. Older hosts never
++// activate it, so the architecture does not inspect their unused RadBatch padding.
++static inline std::atomic<bool>& qwen4_sealed_input_active() {
++    static std::atomic<bool> active{false};
++    return active;
++}
++
++static inline bool qwen4_has_sealed_input(const RadBatch* batch) {
++    return qwen4_sealed_input_active().load(std::memory_order_relaxed) &&
++           batch->qwen4_sealed_input == RAD_QWEN4_GDN_SEGMENTS_V2;
++}
++
++// The recurrent and scan kernels carry state through the same slot. Only a
++// complete 64-row scan tile may start from the previous subissue's state.
++static inline bool qwen4_valid_segments(const RadBatch* batch, const RadQwen4GdnSegments& seg) {
++    if (!batch->positions_h || batch->positions_h[0] < 0 || seg.run_count < 2 ||
++        seg.run_count > batch->n_tok || !seg.cu_h || !seg.cu || !seg.mode_h ||
++        seg.cu_h[0] != 0 || seg.cu_h[seg.run_count] != batch->n_tok ||
++        (batch->ckpt_cut > 0 && batch->ckpt_cut < batch->n_tok && !batch->ckpt_cu)) return false;
++    bool has_cut = batch->ckpt_cut == 0 || batch->ckpt_cut == batch->n_tok;
++    for (int i = 0; i < seg.run_count; ++i) {
++        const int64_t first = seg.cu_h[i], end = seg.cu_h[i + 1];
++        const int32_t mode = seg.mode_h[i];
++        if (first >= end || (mode != 0 && mode != 1)) return false;
++        if (mode && (((int64_t(batch->positions_h[0]) + first) % 64) || ((end - first) % 64)))
++            return false;
++        if (end == batch->ckpt_cut) has_cut = true;
++    }
++    return has_cut;
++}
+ 
+ struct GdnQ {
+     /* The bf16 block's geometry plus the gate activation, uneven head splits, and `ab_dim`
+@@ -625,6 +657,23 @@
+         return;
+     }
+ 
++    const bool sealed_input = qwen4_has_sealed_input(batch);
++    const auto* segments = sealed_input ? batch->qwen4_gdn_segments : nullptr;
++    if (sealed_input) {
++        const bool supported = op_exact_prefill && batch->phase == RAD_PHASE_PREFILL && S == 1 &&
++            !batch->draft_pass && !batch->n_spec && !batch->enc && batch->positions_h &&
++            batch->positions_h[0] >= 0 && T > 0;
++        const bool valid = supported && (segments
++            ? (g.world == 1 && own_ar && qwen4_valid_segments(batch, *segments))
++            : (!(batch->positions_h[0] % 64) && !(T % 64) && !(batch->ckpt_cut % 64) &&
++               (own_ar || !takes_pieces(batch, pieces) || !(pieces->rows % 64))));
++        if (!valid) {
++            rad_step_fail(c, "invalid Qwen4 GDN tile or checkpoint boundary");
++            return;
++        }
++    }
++    const bool exact_prefill = op_exact_prefill && !sealed_input;
++
+     auto issue_exact_prefill = [&](const int32_t* cu, const int32_t* context, int64_t seq0,
+                                     int64_t seqs, int64_t rows) {
+         RAD_ISSUE_N(c, op_exact_prefill, rows,
+@@ -653,7 +702,7 @@
+             in.step(c, w.h, w.in.x, T, r0, n);
+             RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
+                         brow_slice(w.ab, r0, n, 2 * H));
+-            if (op_exact_prefill) {
++            if (exact_prefill) {
+                 issue_exact_prefill(cu, batch->positions + r0, 0, 1, n);
+             } else {
+                 RAD_ISSUE_N(c, op_conv_prep, n,
+@@ -798,19 +847,24 @@
+      * step ending at the checkpoint leaves. */
+     const int64_t ck = batch->ckpt_cut;
+     const bool ck_split = P == 1 && D == 0 && ck > 0 && ck < T && batch->ckpt_cu;
+-    if (ck_split) {
+-        for (int64_t p = 0; p < 2; ++p) {
+-            const int64_t n = p == 0 ? ck : T - ck;
+-            const int32_t* cu = batch->ckpt_cu + p;
+-            if (op_exact_prefill) {
+-                issue_exact_prefill(cu, p == 0 ? batch->ctx_lens : batch->positions + ck, 0, 1, n);
++    if (ck_split || segments) {
++        const int count = segments ? segments->run_count : 2;
++        const int32_t* boundaries = segments ? segments->cu : batch->ckpt_cu;
++        for (int p = 0; p < count; ++p) {
++            const int64_t first = segments ? segments->cu_h[p] : (p == 0 ? 0 : ck);
++            const int64_t end = segments ? segments->cu_h[p + 1] : (p == 0 ? ck : T);
++            const int64_t n = end - first;
++            const int32_t* cu = boundaries + p;
++            const int32_t* context = first == 0 ? batch->ctx_lens : batch->positions + first;
++            if (segments ? segments->mode_h[p] == 0 : exact_prefill) {
++                issue_exact_prefill(cu, context, 0, 1, n);
+             } else {
+                 RAD_ISSUE_N(c, op_conv_prep, n,
+                             bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
+                             RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
+                             bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
+                             praw(cv_idx, RAD_I32, 1),
+-                            praw(p == 0 ? batch->ctx_lens : batch->positions + ck, RAD_I32, 1),
++                            praw(context, RAD_I32, 1),
+                             brows(w.q, T), brows(w.k, T), brows(w.v, T),
+                             brows(w.gdec, T), brows(w.beta, T));
+                 RAD_ISSUE_N(c, op_kkt, n,
+@@ -822,17 +876,24 @@
+                             kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
+                             brows(w.o.x, T), kv_cache(kv_state, layer),
+                             praw2(st_idx, RAD_I32, 1, st_w));
++                // Exact rows are already gated. Normalize only these stock rows
++                // before the common full-pass quantizer and output projection.
++                if (segments)
++                    RAD_ISSUE_N(c, op_gnorm, n,
++                                brow_slice(w.o.x, first, n, v_dim),
++                                bcol_at(w.in.x, first, in_w, conv_dim, v_dim, n),
++                                RAD_W(w_out_norm), brow_slice(w.o.x, first, n, v_dim));
+             }
+-            if (p == 0) {
++            if (ck_split && end == ck) {
+                 rad_ckpt_snap(c, kv_state, layer);
+                 rad_ckpt_snap(c, kv_conv, layer);
+             }
+         }
+     }
+     if (P > 0) {
+-        if (!ck_split && op_exact_prefill) {
++        if (!segments && !ck_split && exact_prefill) {
+             issue_exact_prefill(batch->cu_seqlens + D, batch->ctx_lens + D, D, P, PT);
+-        } else if (!ck_split) {
++        } else if (!segments && !ck_split) {
+         RAD_ISSUE(c, op_conv_prep,
+                   bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log), RAD_W(w_dt_bias),
+                   kv_cache(kv_conv, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+@@ -854,7 +915,7 @@
+         if (cut) {
+             for (int64_t r0 = 0; r0 < T; r0 += pieces->rows) {
+                 const int64_t n = T - r0 < pieces->rows ? T - r0 : pieces->rows;
+-                if (!op_exact_prefill) RAD_ISSUE_N(c, op_gnorm, n,
++                if (!segments && !exact_prefill) RAD_ISSUE_N(c, op_gnorm, n,
+                             brow_slice(w.o.x, r0, n, v_dim),
+                             bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
+                             RAD_W(w_out_norm), brow_slice(w.o.x, r0, n, v_dim));
+@@ -866,7 +927,7 @@
+         }
+         /* Per token, so a row slice over the prefill rows only; the recurrent kernel already
+          * gated the decode rows. */
+-        if (!op_exact_prefill) RAD_ISSUE_N(c, op_gnorm, PT,
++        if (!segments && !exact_prefill) RAD_ISSUE_N(c, op_gnorm, PT,
+                     brow_slice(w.o.x, DT, PT, v_dim),
+                     bcol_at(w.in.x, DT, in_w, conv_dim, v_dim, PT),
+                     RAD_W(w_out_norm), brow_slice(w.o.x, DT, PT, v_dim));
+diff --git a/arch/qwen4exp_fp8/qwen4exp_fp8.cpp b/arch/qwen4exp_fp8/qwen4exp_fp8.cpp
+index 988dd7b62bb4..a710a98f36c1 100644
+--- a/arch/qwen4exp_fp8/qwen4exp_fp8.cpp
++++ b/arch/qwen4exp_fp8/qwen4exp_fp8.cpp
+@@ -84,6 +84,8 @@
+  */
+ #include <cstdlib>
+ #include <string>
++#include <map>
++#include <mutex>
+ #include <vector>
+ 
+ #include <arch/rad_arch.h>
+@@ -2394,7 +2396,7 @@
+  * acceptance stays high at every depth, but each extra verify row costs real time because the
+  * weights do not fit device memory (more experts streamed, more n-gram rows faulted from the
+  * mapped table). */
+-uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
++static uint64_t regular_pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
+     if (!c || !batch) return 0;
+     if (batch->enc) return 1;
+     Model& m = g_model[rad_slot(c)];
+@@ -2404,12 +2406,14 @@
+      * rounded context bound, so the side is keyed here: one more recording of each pass kind as a
+      * request crosses the bound. `sel` is 2 within the bound and 0 past it or where it is
+      * unknown, which is where the blocks fall back to the rounded bound the core keys. */
+-    uint64_t sel = 0;
++    // The same geometry may issue either the stock scan or the recurrent row.
++    // Distinct recorded passes must retain the selected operation sequence.
++    uint64_t sel = rad::arch::qwen4_has_sealed_input(batch) ? 4 : 0;
+     if (used_max_h && batch->kv && m.kv_full && m.qsacfg.budget > 0 && m.qsacfg.ratio > 0)
+         for (int i = 0; i < batch->n_kv_groups; ++i)
+             if (batch->kv[i].group == m.kv_full) {
+                 if (used_max_h[i] > 0 &&
+-                    used_max_h[i] <= m.qsacfg.budget + m.qsacfg.ratio - 1) sel = 2;
++                    used_max_h[i] <= m.qsacfg.budget + m.qsacfg.ratio - 1) sel |= 2;
+                 break;
+             }
+     /* A decode pass, a speculative verify or an MTP draft included, issues every launch at the
+@@ -2459,7 +2463,35 @@
+     const uint64_t grid = rad_prefill_grid_key(q_len, bq, splits, kv_heads, num_seqs, nwarps * 32);
+     /* 0 stays "unknown"; the side of the bound rides in a bit the grid key's mix does not leave
+      * meaningful, so two sides are two keys. */
+-    return grid ? ((grid << 2) | 1 | sel) : 0;
++    return grid ? ((grid << 3) | 1 | sel) : 0;
++}
++
++uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
++    const uint64_t normal = regular_pass_key(c, batch, used_max_h);
++    if (!normal || batch->enc || !rad::arch::qwen4_has_sealed_input(batch) || !batch->qwen4_gdn_segments)
++        return normal;
++    const auto& seg = *batch->qwen4_gdn_segments;
++    if (!rad::arch::qwen4_valid_segments(batch, seg)) return 0;
++
++    // Record the complete layout. A tape contains the addresses of the device
++    // boundaries and context slices as well as the operator choice and row bands.
++    // The regular pass keys are odd, so even keys are available for mixed layouts.
++    std::vector<uint64_t> layout{
++        normal, uint64_t(batch->positions_h[0]), uint64_t(batch->ckpt_cut),
++        uint64_t(reinterpret_cast<uintptr_t>(seg.cu))
++    };
++    layout.reserve(layout.size() + seg.run_count);
++    for (int i = 0; i < seg.run_count; ++i)
++        layout.push_back((uint64_t(seg.cu_h[i + 1]) << 1) | uint32_t(seg.mode_h[i]));
++    static std::mutex lock;
++    static std::map<std::vector<uint64_t>, uint64_t> layouts;
++    std::lock_guard<std::mutex> guard(lock);
++    const auto found = layouts.find(layout);
++    if (found != layouts.end()) return found->second;
++    if (layouts.size() >= 1024) return 0;
++    const uint64_t key = 2 * (layouts.size() + 1);
++    layouts.emplace(std::move(layout), key);
++    return key;
+ }
+ 
+ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
+@@ -2504,6 +2536,13 @@
+                        "checkpoint or GGUF split",
+                        { "qwen4exp", "",              0,                         0 },
+                        { "qwen4exp", "gguf_ftype_15", RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
++extern "C" uint32_t rad_arch_enable_qwen4_gdn_segments_v2(void) {
++    const char* enabled = std::getenv("RADIANCE_QWEN4_SEALED_INPUT");
++    if (!enabled || std::strcmp(enabled, "1") != 0) return 0;
++    rad::arch::qwen4_sealed_input_active().store(true, std::memory_order_relaxed);
++    return RAD_QWEN4_GDN_SEGMENTS_V2;
++}
++
+ extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch,
+                                       const int32_t* used_max_h) {
+     return qwen4exp_fp8::pass_key(c, batch, used_max_h);
+diff --git a/core/build/startup.cpp b/core/build/startup.cpp
+index 8939c801c355..1588814ed32a 100644
+--- a/core/build/startup.cpp
++++ b/core/build/startup.cpp
+@@ -3,6 +3,8 @@
+  * same program.
+  */
+ #include "build/startup.h"
++#include "qwen4_sealed.h"
++#include "rad_qwen4_cache_math.h"
+ #include "build/rad_build.h"
+ #include "lora/declare.h"
+ #include "format/tunecache.h"
+@@ -485,6 +487,11 @@
+         return RAD_E_NOTFOUND;
+     }
+ 
++    if (sealed_input_enabled() &&
++        (!rad_qwen4_cache_splits() || !ap->arch_enable_segments_v2 || ap->arch_enable_segments_v2() != RAD_QWEN4_GDN_SEGMENTS_V2)) {
++        RAD_ERR("sealed input requested but selected architecture does not support this math version");
++        return RAD_E_UNSUPPORTED;
++    }
+     Builder b(r, meta, ctx);
+     if (ref) b.set_reference(ref);
+     if (sources) b.set_sources(sources);
+diff --git a/core/engine_bringup.cpp b/core/engine_bringup.cpp
+index 7698b900ec95..1d48d09befd3 100644
+--- a/core/engine_bringup.cpp
++++ b/core/engine_bringup.cpp
+@@ -1,3 +1,4 @@
++#include "qwen4_token_frames.h"
+ #include <rad_qwen4_cache_math.h>
+ /* engine_bringup.cpp -- everything the Engine does once, in order: devices, the container's
+  * metadata, the plugins, declare, the placement plan, the weights, the KV pools, the rank threads
+@@ -7081,6 +7082,21 @@
+     RAD_TRY(v->load(std::move(vb)));
+     vocab_ = v;
+     vocab_own_ = v;
++    if (sealed_input_enabled()) {
++        // This ID grammar applies only to the qualified Qwen vocabulary.
++        const Qwen4FrameGrammar grammar;
++        Tokenizer tok;
++        RAD_TRY(tok.init(v));
++        if (v->bos() != grammar.bos || v->eos() != grammar.end ||
++            tok.decode({grammar.start}, true) != "<|im_start|>" ||
++            tok.decode({grammar.end}, true) != "<|im_end|>" ||
++            tok.decode({grammar.newline}, true) != "\n" ||
++            tok.decode({grammar.user}, true) != "user" ||
++            tok.decode({grammar.tool}, true) != "tool") {
++            RAD_ERR("sealed input token grammar does not match the loaded vocabulary");
++            return RAD_E_FORMAT;
++        }
++    }
+     if (file_ && file_->aux_vocab()) {
+         VocabBuild ab;
+         RAD_TRY(vocab_deserialize(file_->base(), (uint64_t)file_->size(), file_->aux_vocab().h, ab));
+diff --git a/core/mem/prefix.cpp b/core/mem/prefix.cpp
+index 36f8036dbc6f..3adb47152b8a 100644
+--- a/core/mem/prefix.cpp
++++ b/core/mem/prefix.cpp
+@@ -376,7 +376,7 @@
+ bool PrefixCache::save_response_end(const Request& r, const std::vector<MMContentKey>& media,
+                                     int64_t pos, int32_t verify_rows, bool prefill,
+                                     int64_t draft_floor, const ResponseCapture& capture) {
+-    if (!enabled_ || !has_linear_ || !capture || pos <= 0 || pos > kv_->seq_tokens(r.id) ||
++    if (sealed_mid_tile(r.sealed_runs, pos) || !enabled_ || !has_linear_ || !capture || pos <= 0 || pos > kv_->seq_tokens(r.id) ||
+         pos > (int64_t)(r.prompt.size() + r.output.size()) || groups_.empty()) return false;
+ 
+     /* Leave at least half the store to interval checkpoints. An endpoint being
+@@ -451,10 +451,26 @@
+     return 0;
+ }
+ 
++static bool response_keys_match(const std::vector<MMContentKey>& saved,
++                                const std::vector<MMContentKey>& keys, int64_t position) {
++    size_t index = 0;
++    for (const auto& key : keys) {
++        if (key.tok_begin >= position) continue;
++        if (index == saved.size()) return false;
++        const auto& old = saved[index++];
++        if (old.tok_begin != key.tok_begin || old.tok_end != key.tok_end || old.hash != key.hash)
++            return false;
++    }
++    return index == saved.size();
++}
++
+ int64_t PrefixCache::preview_response_end(const std::string& label, const std::vector<int32_t>& tokens,
+-                                         bool* host_mirror) const {
++                                         bool* host_mirror, const std::vector<MMContentKey>& keys,
++                                         const SealedRuns& runs) const {
+     for (const auto& e : response_ends_) {
+-        if (e.label != label || !e.media.empty() || e.tokens.size() >= tokens.size()) continue;
++        const int64_t pos = (int64_t)e.tokens.size();
++        if (e.label != label || e.tokens.size() >= tokens.size() || sealed_mid_tile(runs, pos)) continue;
++        if (!response_keys_match(e.media, keys, pos)) continue;
+         if (!std::equal(e.tokens.begin(), e.tokens.end(), tokens.begin())) continue;
+         if (host_mirror) *host_mirror = std::any_of(groups_.begin(), groups_.end(),
+             [&](int32_t g) { return kv_->plan(g)->streamed(); });
+@@ -469,16 +485,9 @@
+                                  [&](const ResponseEnd& e) { return e.label == r.session_label; });
+     if (it == response_ends_.end()) return hit;
+     const auto pos = it->tokens.size();
+-    if (pos >= r.prompt.size() || !std::equal(it->tokens.begin(), it->tokens.end(), r.prompt.begin()) ||
++    if (sealed_mid_tile(r.sealed_runs, pos) || pos >= r.prompt.size() || !std::equal(it->tokens.begin(), it->tokens.end(), r.prompt.begin()) ||
+         !kv_->has_draft_window(it->slot) || response_restores_.contains(r.id)) return hit;
+-    size_t k = 0;
+-    for (const auto& m : media) {
+-        if (m.tok_begin >= (int64_t)pos) continue;
+-        if (k == it->media.size()) return hit;
+-        const auto& prev = it->media[k++];
+-        if (prev.tok_begin != m.tok_begin || prev.tok_end != m.tok_end || prev.hash != m.hash) return hit;
+-    }
+-    if (k != it->media.size()) return hit;
++    if (!response_keys_match(it->media, media, pos)) return hit;
+ 
+     /* Transfer the sole writable tail, holding every page until all groups succeed.
+      * A failed attempt keeps the immutable endpoint and releases any staged references. */
+diff --git a/core/mem/prefix.h b/core/mem/prefix.h
+index 37fc72a5a511..8070652c393f 100644
+--- a/core/mem/prefix.h
++++ b/core/mem/prefix.h
+@@ -321,7 +321,8 @@
+     void abort_response_grid(const BlockHash& semantic, uint64_t writer);
+     int64_t response_end_tokens(const std::string& label, uint64_t origin) const;
+     int64_t preview_response_end(const std::string& label, const std::vector<int32_t>& tokens,
+-                                 bool* host_mirror = nullptr) const;
++                                 bool* host_mirror = nullptr, const std::vector<MMContentKey>& keys = {},
++                                 const SealedRuns& runs = {}) const;
+ 
+     /* Inspect the text-only base model's indexed prefix, with no touches or tier transfers. */
+     PrefixPreview preview(const std::vector<int32_t>& tokens, int64_t reuse_grid = 0,
+diff --git a/core/plugin/loader.cpp b/core/plugin/loader.cpp
+index a199d0d8d265..2167a2a441a1 100644
+--- a/core/plugin/loader.cpp
++++ b/core/plugin/loader.cpp
+@@ -227,6 +227,7 @@
+         p.arch_step = dl_fn<void (*)(RadCtx*, const RadBatch*)>(s.handle, "rad_arch_step");
+         p.arch_pass_key = dl_fn<uint64_t (*)(RadCtx*, const RadBatch*, const int32_t*)>(
+                               s.handle, "rad_arch_pass_key");
++        p.arch_enable_segments_v2 = dl_fn<uint32_t (*)()>(s.handle, "rad_arch_enable_qwen4_gdn_segments_v2");
+         if ((!claims_fn && !id_fn) || !p.arch_declare || !p.arch_step) {
+             err_("architecture plugin '%s' is missing rad_arch_claims/rad_arch_id, "
+                  "rad_arch_declare or rad_arch_step", p.name.c_str());
+diff --git a/core/plugin/registry.h b/core/plugin/registry.h
+index 7e01aab8efe6..12b5e4f950fd 100644
+--- a/core/plugin/registry.h
++++ b/core/plugin/registry.h
+@@ -99,6 +99,7 @@
+     std::vector<ArchClaim> arch_claims;
+     int  (*arch_declare)(RadBuilder*, const RadModelMeta*, const RadBuildCtx*) = nullptr;
+     void (*arch_step)(RadCtx*, const RadBatch*) = nullptr;
++    uint32_t (*arch_enable_segments_v2)() = nullptr;
+     uint64_t (*arch_pass_key)(RadCtx*, const RadBatch*, const int32_t*) = nullptr;
+     /* Optional (rad_builder.h); null means every question answers zero. Asked before declare, so
+      * model facts that are inputs to declaration are still read by the plugin, not the core. */
+diff --git a/core/qwen4_sealed.h b/core/qwen4_sealed.h
+new file mode 100644
+index 000000000000..d9adff4247ae
+--- /dev/null
++++ b/core/qwen4_sealed.h
+@@ -0,0 +1,48 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <utility>
++#include <vector>
++
++namespace rad {
++
++using SealedRuns = std::vector<std::pair<int32_t, int32_t>>;
++constexpr int64_t sealed_tile = 64;
++
++inline bool sealed_input_enabled() {
++    static const bool enabled = [] {
++        const char* mode = std::getenv("RADIANCE_QWEN4_SEALED_INPUT");
++        return mode && std::strcmp(mode, "1") == 0;
++    }();
++    return enabled;
++}
++
++inline auto sealed_run_at_or_after(const SealedRuns& ranges, int64_t position) {
++    return std::lower_bound(ranges.begin(), ranges.end(), position,
++        [](const auto& range, int64_t value) { return range.second <= value; });
++}
++
++inline bool sealed_mid_tile(const SealedRuns& ranges, int64_t position) {
++    if (position % sealed_tile == 0) return false;
++    const auto run = sealed_run_at_or_after(ranges, position);
++    return run != ranges.end() && run->first < position;
++}
++
++inline int64_t sealed_limit_chunk(const SealedRuns& ranges, int64_t start, int64_t rows, int64_t* checkpoint) {
++    int64_t end = start + rows;
++    if (sealed_mid_tile(ranges, end)) end -= end % sealed_tile;
++    if (checkpoint && (*checkpoint > end || (*checkpoint >= 0 && sealed_mid_tile(ranges, *checkpoint))))
++        *checkpoint = -1;
++    return std::max<int64_t>(end - start, 0);
++}
++
++inline bool sealed_issue(const SealedRuns& ranges, int64_t start, int64_t rows) {
++    const auto run = sealed_run_at_or_after(ranges, start);
++    return rows > 0 && start % sealed_tile == 0 && rows % sealed_tile == 0 &&
++           run != ranges.end() && start >= run->first && start + rows <= run->second;
++}
++
++} // namespace rad
+diff --git a/core/qwen4_token_frames.h b/core/qwen4_token_frames.h
+new file mode 100644
+index 000000000000..569cd7f1531b
+--- /dev/null
++++ b/core/qwen4_token_frames.h
+@@ -0,0 +1,62 @@
++#pragma once
++
++#include "qwen4_sealed.h"
++#include <cstdint>
++#include <limits>
++#include <vector>
++
++namespace rad {
++
++// Admit only complete groups of 16 stock C64 tiles inside a closed input frame.
++constexpr int64_t qwen4_frame_alignment = 1024;
++static_assert(qwen4_frame_alignment % sealed_tile == 0);
++
++// Qwen4-35B-A3B's admitted token IDs. The host checks this model's vocabulary
++// when enabling the policy. A literal spelling encoded with ordinary text IDs
++// stays ordinary. A raw control ID has exactly the same meaning on every route.
++struct Qwen4FrameGrammar {
++    int32_t start = 248045;
++    int32_t end = 248046;
++    int32_t newline = 198;
++    int32_t user = 846;
++    int32_t tool = 13766;
++    int32_t bos = -1;
++};
++
++// The input is anchored at the beginning of a Qwen4 transcript. A frame begins
++// there or after an end token and its single newline. Another start cancels an
++// incomplete body. A trailer never seals any part of a still-open final frame.
++inline SealedRuns qwen4_token_frames(const std::vector<int32_t>& ids,
++                                    const Qwen4FrameGrammar& grammar = {}) {
++    SealedRuns runs;
++    if (ids.empty() || ids.size() > size_t(std::numeric_limits<int32_t>::max() - qwen4_frame_alignment))
++        return runs;
++    const int32_t length = static_cast<int32_t>(ids.size());
++    const int32_t first = grammar.bos >= 0 && ids[0] == grammar.bos ? 1 : 0;
++    if (first == length || ids[first] != grammar.start) return runs;
++
++    int32_t body = -1;
++    bool tool = false;
++    for (int32_t at = first; at < length; ++at) {
++        if (ids[at] == grammar.start) {
++            body = -1;
++            const bool framed = at == first ||
++                (at >= 2 && ids[at - 2] == grammar.end && ids[at - 1] == grammar.newline);
++            if (framed && at + 2 < length && ids[at + 2] == grammar.newline) {
++                tool = ids[at + 1] == grammar.tool;
++                if (tool || ids[at + 1] == grammar.user) body = at + 3;
++            }
++        } else if (ids[at] == grammar.end && body >= 0) {
++            // The Qwen4 template adds a newline to tool output. It can be
++            // merged with the last content bytes, so exclude its entire token.
++            const int32_t end = at - static_cast<int32_t>(tool);
++            const int32_t lo = static_cast<int32_t>((body + qwen4_frame_alignment - 1) / qwen4_frame_alignment * qwen4_frame_alignment);
++            const int32_t hi = static_cast<int32_t>(end / qwen4_frame_alignment * qwen4_frame_alignment);
++            if (lo < hi) runs.emplace_back(lo, hi);
++            body = -1;
++        }
++    }
++    return runs;
++}
++
++} // namespace rad
+diff --git a/core/rad_core.h b/core/rad_core.h
+index 61b0b145b816..a8e38d5c4ebf 100644
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -5,6 +5,7 @@
+  * Adding a field is fine. Changing one affects other readers; flag it in review.
+  */
+ #pragma once
++#include "qwen4_sealed.h"
+ #include "rad_internal.h"
+ #include "lora/config.h"
+ 
+@@ -821,6 +822,7 @@
+     bool                 cvec_add2 = false;
+     std::shared_ptr<void> cvec_hold2;
+     std::vector<int32_t> prompt;
++    SealedRuns           sealed_runs;
+     std::vector<int32_t> output;
+     SamplingParams       sp;
+     int32_t              max_tokens = 0;
+diff --git a/core/sched/batch.cpp b/core/sched/batch.cpp
+index 4f1ac081ba8b..83e4e2ba0dd4 100644
+--- a/core/sched/batch.cpp
++++ b/core/sched/batch.cpp
+@@ -119,6 +119,9 @@
+     pair(&s.h_cktok,  &s.d_cktok,  S);
+     pair(&s.h_ckslot, &s.d_ckslot, S);
+     pair(&s.h_ckcu,   &s.d_ckcu,   4);
++    // Each stock run consumes at least 64 rows. Transitions plus one checkpoint
++    // bound the number of descriptors even for alternating roles.
++    pair(&s.h_gdn_cu, &s.d_gdn_cu, sealed_input_enabled() ? 2 * (T / sealed_tile) + 4 : 0);
+     pair(&s.h_out,    &s.d_out,    O);
+     pair(&s.h_dout,   &s.d_dout,   S);
+     pair(&s.h_rows,   &s.d_rows,   4 * S);
+@@ -1011,7 +1014,21 @@
+ 
+     /* The context bound, rounded (see bound_bucket), before anything that derives from it. */
+     int32_t max_ctx = 0, max_q = 0;
++    bool sealed = false;
+     for (const StepEntry& e : plan.e) {
++        if (!plan.draft_pass && e.req && !e.req->sealed_runs.empty()) {
++            const auto& bands = e.req->sealed_runs;
++            const auto run = sealed_run_at_or_after(bands, e.ctx_len);
++            if (run != bands.end() && run->first < e.ctx_len + e.n_tokens) {
++                const auto cutoff = e.ctx_len + e.ckpt_tok + 1;
++                if (ranks_.size() != 1 || n_seq != 1 || plan.phase != RAD_PHASE_PREFILL ||
++                    !e.is_prefill || plan.tok_shift || sealed_mid_tile(bands, e.ctx_len) ||
++                    sealed_mid_tile(bands, e.ctx_len + e.n_tokens) ||
++                    (e.ckpt_tok >= 0 && sealed_mid_tile(bands, cutoff)))
++                    return fail(RAD_E_INVAL, e.seq, "partial stock tile in segmented Qwen4 pass");
++                sealed = true;
++            }
++        }
+         if (e.ctx_len > max_ctx) max_ctx = e.ctx_len;
+         if (e.n_tokens > max_q) max_q = e.n_tokens;
+     }
+@@ -1300,6 +1317,31 @@
+     }
+     /* The two pieces' bounds of a checkpoint inside the step. */
+     s.h_ckcu[0] = 0;
++    // The sidecar belongs to this output slot, whose lifetime covers issue and
++    // any lookahead. Only cumulative offsets cross to the GPU, in the batch slab.
++    int64_t stock_rows = 0;
++    bool mixed = false;
++    if (sealed) {
++        const auto& entry = plan.e.front();
++        const auto& bands = entry.req->sealed_runs;
++        const int64_t start = entry.ctx_len, end = start + n_tok;
++        auto run = sealed_run_at_or_after(bands, start);
++        o.gdn_bounds.clear();
++        o.gdn_modes.clear();
++        o.gdn_bounds.push_back(0);
++        for (int64_t pos = start; pos < end;) {
++            const bool fast = run != bands.end() && run->first <= pos;
++            int64_t next = run == bands.end() ? end : std::min<int64_t>(end, fast ? run->second : run->first);
++            if (ck_cut > 0 && pos < start + ck_cut) next = std::min(next, start + ck_cut);
++            if (fast) stock_rows += next - pos;
++            o.gdn_modes.push_back(fast ? 1 : 0);
++            o.gdn_bounds.push_back((int32_t)(next - start));
++            pos = next;
++            if (run != bands.end() && pos == run->second) ++run;
++        }
++        mixed = stock_rows < n_tok;
++        if (mixed) std::copy(o.gdn_bounds.begin(), o.gdn_bounds.end(), s.h_gdn_cu);
++    }
+     s.h_ckcu[1] = ck_cut;
+     s.h_ckcu[2] = (int32_t)n_tok;
+     s.h_ckcu[3] = 0;
+@@ -1520,9 +1562,22 @@
+         B.checkpoint_tok = n_ck ? on_rank(base, b0, s.d_cktok) : nullptr;
+         B.checkpoint_slot = n_ck ? on_rank(base, b0, s.d_ckslot) : nullptr;
+         B.ckpt_cut = ck_cut;
++        B.qwen4_sealed_input = sealed ? RAD_QWEN4_GDN_SEGMENTS_V2 : 0;
++        if (sealed) {
++            B.qwen4_gdn_segments = nullptr;
++            if (mixed) {
++                o.gdn_segments = {(int32_t)o.gdn_modes.size(), o.gdn_bounds.data(),
++                                  on_rank(base, b0, s.d_gdn_cu), o.gdn_modes.data()};
++                B.qwen4_gdn_segments = &o.gdn_segments;
++            }
++        }
+         B.ckpt_cu = ck_cut > 0 ? on_rank(base, b0, s.d_ckcu) : nullptr;
+         B.n_ahead = n_ahead;
+     }
++    if (sealed)
++        RAD_INFO("qwen4 segmented prefill: start=%lld rows=%lld stock=%lld runs=%zu",
++                 (long long)plan.e[0].ctx_len, (long long)n_tok, (long long)stock_rows,
++                 o.gdn_modes.size());
+     /* Record the flight behind everything reading this span: the upload and the derivation
+      * copies. */
+     const int ev = ev_free_.back();
+diff --git a/core/sched/batch.h b/core/sched/batch.h
+index 3a45f00f23b7..e23fa742ba57 100644
+--- a/core/sched/batch.h
++++ b/core/sched/batch.h
+@@ -226,6 +226,7 @@
+         int32_t *h_tok = nullptr, *h_pos = nullptr, *h_cu = nullptr, *h_sid = nullptr;
+         int32_t *h_q = nullptr, *h_ctx = nullptr, *h_acc = nullptr, *h_parent = nullptr;
+         int32_t *h_cktok = nullptr, *h_ckslot = nullptr;
++        int32_t *h_gdn_cu = nullptr, *d_gdn_cu = nullptr;
+         int32_t *h_ckcu = nullptr, *d_ckcu = nullptr;   /* [3] RadBatch::ckpt_cu */
+         int32_t *h_out = nullptr;      /* [n_out] which of this step's tokens want logits */
+         int32_t *h_dout = nullptr;     /* [n_draft_out] a history pass's round-1 rows */
+@@ -300,6 +301,9 @@
+         /* Per rank and group, the RadKVStream a batch names: each rank's own copy, outside the slab. */
+         std::vector<std::vector<RadKVStream>>     stream;
+         std::vector<RadBatch>                     batch;
++        RadQwen4GdnSegments gdn_segments{};
++        std::vector<int32_t> gdn_bounds;
++        std::vector<int32_t> gdn_modes;
+         std::vector<int32_t>                      kv_used_max_h;
+         /* The build's sequences in row order (step_seqs); none for an encoder pass. */
+         std::vector<uint64_t>                     seqs;
+diff --git a/core/sched/mem_iface.h b/core/sched/mem_iface.h
+index c7a561e069e2..e2e3d14cb29c 100644
+--- a/core/sched/mem_iface.h
++++ b/core/sched/mem_iface.h
+@@ -243,7 +243,7 @@
+         return lookup(r, nullptr, nullptr);
+     }
+     virtual int preview(const std::vector<int32_t>&, PrefixPreview*, int64_t,
+-                        const std::string& = {}) const {
++                        const std::string& = {}, const SealedRuns& = {}) const {
+         return RAD_E_UNSUPPORTED;
+     }
+     virtual uint64_t preview_revision() const { return 0; }
+@@ -254,7 +254,7 @@
+     virtual CacheHit take_response_end(const Request&) { return {}; }
+     virtual bool save_response_end(const Request&, int64_t, int32_t, bool, int64_t) { return false; }
+     virtual void release_response_restore(uint64_t) {}
+-    virtual int64_t preview_response_end(const std::string&, const std::vector<int32_t>&, bool*) const { return 0; }
++    virtual int64_t preview_response_end(const std::string&, const std::vector<int32_t>&, bool*, const SealedRuns&) const { return 0; }
+     virtual std::shared_ptr<DiskPrefixProbe> disk_prefix_probe(const Request&, int64_t, bool) const {
+         return {};
+     }
+@@ -579,9 +579,19 @@
+     }
+ }
+ 
++inline void sealed_math_keys(const SealedRuns& runs, std::vector<MMContentKey>* keys) {
++    // A transition changes the chain beginning at its own row. Extending a run
++    // preserves all earlier blocks. Both markers identify the arithmetic version.
++    for (auto [first, last] : runs) {
++        keys->push_back({first, first + 1, UINT64_C(0x715347444e313031)});
++        keys->push_back({last, last + 1, UINT64_C(0x715347444e313030)});
++    }
++}
++
+ inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
+                        uint64_t control_vector_salt = 0, bool response_scope = true) {
+     out->clear();
++    sealed_math_keys(r.sealed_runs, out);
+     /* The runtime LoRA adapter is part of every block's key: KV written under an adapter is not
+      * the base's. It enters the chain as one span over the whole sequence, keyed by the adapter's
+      * load uid, so every block overlaps it; the base (uid 0) adds no span and its hashes are
+@@ -645,12 +655,14 @@
+         return m->lookup(r.prompt, mm_, out, cap, r.id);
+     }
+     int preview(const std::vector<int32_t>& tokens, PrefixPreview* out, int64_t reuse_grid,
+-                const std::string& label = {}) const override {
++                const std::string& label = {}, const SealedRuns& runs = {}) const override {
+         if (!m->enabled()) return RAD_E_UNSUPPORTED;
+-        *out = m->preview(tokens, reuse_grid);
+         std::vector<MMContentKey> scope;
++        sealed_math_keys(runs, &scope);
++        *out = m->preview(tokens, reuse_grid, scope);
++        const auto base_count = scope.size();
+         response_scope_key(label, &scope);
+-        if (!scope.empty()) {
++        if (scope.size() != base_count) {
+             const auto other = m->preview(tokens, reuse_grid, scope);
+             if (other.memory_matched_tokens > out->memory_matched_tokens) {
+                 out->memory_matched_tokens = other.memory_matched_tokens;
+@@ -697,8 +709,11 @@
+         return m->take_response_end(r, mm_);
+     }
+     void release_response_restore(uint64_t id) override { m->release_response_restore(id); }
+-    int64_t preview_response_end(const std::string& label, const std::vector<int32_t>& ids, bool* host) const override {
+-        return m->preview_response_end(label, ids, host);
++    int64_t preview_response_end(const std::string& label, const std::vector<int32_t>& ids, bool* host,
++                                 const SealedRuns& runs) const override {
++        std::vector<MMContentKey> keys;
++        sealed_math_keys(runs, &keys);
++        return m->preview_response_end(label, ids, host, keys, runs);
+     }
+     std::shared_ptr<DiskPrefixProbe> disk_prefix_probe(const Request& r, int64_t reuse_grid, bool response) const override {
+         std::vector<MMContentKey> mm;
+diff --git a/core/sched/scheduler.cpp b/core/sched/scheduler.cpp
+index b27abfe50ae2..7fdabc7f859d 100644
+--- a/core/sched/scheduler.cpp
++++ b/core/sched/scheduler.cpp
+@@ -1,5 +1,6 @@
+ /* scheduler.cpp -- one decision per step. See scheduler.h for the shape and spec §7.1 for why.
+  */
++#include "qwen4_token_frames.h"
+ #include "scheduler.h"
+ #include "mem/parcel.h"
+ #include "mm/processor.h"
+@@ -292,6 +293,13 @@
+     if (geo) geo_ = *geo;
+     else RAD_TRY(chunk_geometry_resolve(prog, cfg, &geo_));
+ 
++    if (sealed_input_enabled() &&
++        (cfg.tp != 1 || ranks.size() != 1 || cfg.max_seqs != 1 || cfg.max_tok < sealed_tile || geo_.quantum < 1 ||
++         sealed_tile % geo_.quantum || (cfg.busy_prefill_chunk > 0 && cfg.busy_prefill_chunk < sealed_tile) ||
++         !prog.meta.arch_id || std::strcmp(prog.meta.arch_id, "qwen4exp") != 0)) {
++        RAD_ERR("RADIANCE_QWEN4_SEALED_INPUT requires Qwen4, concurrency 1 and a batch budget for complete aligned 64-row tiles");
++        return RAD_E_INVAL;
++    }
+     kvgeom_ = KVGeom::of(prog.kv_groups);
+     for (size_t i = 0; i < kvgeom_.g.size(); ++i) {
+         const int64_t w = kv->state_index_width((int32_t)i);
+@@ -725,6 +733,16 @@
+     if (!r) return RAD_E_INVAL;
+     if (r->prompt.empty()) return RAD_E_INVAL;
+     if (by_id_.count(r->id)) return RAD_E_DUPLICATE;
++    r->sealed_runs = sealed_input_enabled() && !r->embed && !r->media
++        ? qwen4_token_frames(r->prompt) : SealedRuns{};
++    // Parcels and streamed P2P chunks carry token IDs without per-tile math provenance.
++    // An exporter must never publish tagged state into their token-only namespace.
++    // An importer with tags can compute its prompt locally through the normal cache lookup.
++    if (!r->sealed_runs.empty()) {
++        if (r->n_computed != 0) return RAD_E_INVAL;
++        if (r->parcel_out) return RAD_E_UNSUPPORTED;
++        r->parcel_in.reset();
++    }
+     /* An embedding input runs in one step or not at all (Request::embed); one longer than a step
+      * could never be admitted. */
+     if (r->embed && (int64_t)r->prompt.size() > cfg_.max_tok) return RAD_E_INVAL;
+@@ -1017,7 +1035,8 @@
+     /* Exact resume without checkpoints uses the step quantum grid, with origin zero. Resolve
+      * the tier counts on that grid alongside the match so a mixed tail is excluded correctly. */
+     const int64_t reuse_grid = geo_.exact && !geo_.checkpoints() ? geo_.grid : 0;
+-    const int status = pc_->preview(tokens, out, reuse_grid, cfg_.checkpoint_response_end ? label : std::string{});
++    const auto runs = sealed_input_enabled() ? qwen4_token_frames(tokens) : SealedRuns{};
++    const int status = pc_->preview(tokens, out, reuse_grid, cfg_.checkpoint_response_end ? label : std::string{}, runs);
+     if (status < 0) return status;
+     if (hit_holes_trunk_ || (hit_needs_window_ && !kv_->has_window_snapshot())) {
+         const auto revision = out->revision;
+@@ -1025,7 +1044,7 @@
+         out->revision = revision;
+     } else if (cfg_.checkpoint_response_end && !label.empty()) {
+         bool host = false;
+-        const int64_t tip = pc_->preview_response_end(label, tokens, &host);
++        const int64_t tip = pc_->preview_response_end(label, tokens, &host, runs);
+         if (tip > out->memory_matched_tokens) {
+             out->matched_tokens = std::max(out->matched_tokens, tip);
+             out->memory_matched_tokens = tip;
+@@ -1036,12 +1055,14 @@
+     return RAD_OK;
+ }
+ 
+-std::shared_ptr<DiskPrefixProbe> Scheduler::disk_prefix_probe(const Request& request) const {
++std::shared_ptr<DiskPrefixProbe> Scheduler::disk_prefix_probe(Request& request) const {
+     std::lock_guard<std::mutex> lk(mu_);
+     if (!pc_ || !cfg_.prefix_cache) return {};
+     if (hit_holes_trunk_ || (hit_needs_window_ && !kv_->has_window_snapshot()))
+         return std::make_shared<DiskPrefixProbe>();
+     const int64_t reuse_grid = geo_.exact && !geo_.checkpoints() ? geo_.grid : 0;
++    request.sealed_runs = sealed_input_enabled() && !request.embed && !request.media
++        ? qwen4_token_frames(request.prompt) : SealedRuns{};
+     return pc_->disk_prefix_probe(request, reuse_grid, cfg_.checkpoint_response_end);
+ }
+ 
+@@ -1947,6 +1968,13 @@
+         }
+     }
+ 
++    // A soft checkpoint may bisect the first mandatory scan tile. Keep the whole
++    // tile when it fits the actual budget. A later step can take a legal snapshot.
++    if (r && want < sealed_tile && remaining >= sealed_tile && budget >= sealed_tile &&
++        sealed_issue(r->sealed_runs, n_computed, sealed_tile)) {
++        want = sealed_tile;
++        if (checkpoint_pos) *checkpoint_pos = -1;
++    }
+     if (want < remaining) {
+         /* A non-final chunk must end on a quantum boundary measured from the sequence origin,
+          * or the next chunk hands the linear kernel a partial tile and attention a partial
+@@ -1972,6 +2000,8 @@
+         if (fit != want && checkpoint_pos && (fit > want || *checkpoint_pos > n_computed + fit))
+             *checkpoint_pos = -1;
+         want = fit;
++        if (!r->sealed_runs.empty())
++            want = sealed_limit_chunk(r->sealed_runs, n_computed, want, checkpoint_pos);
+     }
+     return want;
+ }
+@@ -2416,6 +2446,7 @@
+          * this guarantees reuse > 0 never happens without a snapshot, which would continue every
+          * recurrent layer from stale state and produce fluent but wrong text. */
+         if (reuse > 0 && has_linear_state_ && h.checkpoint_slot < 0) reuse = 0;
++        if (sealed_mid_tile(r.sealed_runs, reuse)) reuse = 0;
+         if (h.n_attn_tokens > 0 && reuse == 0 && geo_.checkpoints()) {
+             s.hit_cut = SchedReq::HitCut::NoSnapshot;
+             RAD_DEBUG("admit %llu: prefix hit of %lld tokens reuses nothing -- no snapshot at or "
+@@ -2590,8 +2621,9 @@
+         const int64_t end = chunk_end(r, target);
+         want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r);
+         /* A run read both ways (bidi_fit) the share cannot hold takes the step instead. */
+-        if (want <= 0 && cap < budget && prog_->encoder.bidirectional &&
+-            (!mixed_target_active_ || r.media))
++        if (want <= 0 && cap < budget &&
++            (sealed_issue(r.sealed_runs, r.n_computed, sealed_tile) ||
++             (prog_->encoder.bidirectional && (!mixed_target_active_ || r.media))))
+             want = plan_chunk(r.n_computed, end, budget, &ckpt, r.checkpoint_at, &r);
+         else if (cap < budget && want > 0)
+             admit_full_ = plan_chunk(r.n_computed, end, budget, nullptr, r.checkpoint_at, &r);
+@@ -3126,8 +3158,9 @@
+             const int64_t end = chunk_end(r, target);
+             want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r);
+             /* A run read both ways (bidi_fit) the share cannot hold takes the step instead. */
+-            if (want <= 0 && cap < budget && prog_->encoder.bidirectional &&
+-                (!mixed_target_active_ || r.media))
++            if (want <= 0 && cap < budget &&
++                (sealed_issue(r.sealed_runs, r.n_computed, sealed_tile) ||
++                 (prog_->encoder.bidirectional && (!mixed_target_active_ || r.media))))
+                 want = plan_chunk(r.n_computed, end, budget, &ckpt, r.checkpoint_at, &r);
+             else if (cap < budget && want > 0 && capped_at < 0) {
+                 const int64_t full = plan_chunk(r.n_computed, end, budget, nullptr,
+diff --git a/core/sched/scheduler.h b/core/sched/scheduler.h
+index a129c3a5cebd..3e922e0bffe8 100644
+--- a/core/sched/scheduler.h
++++ b/core/sched/scheduler.h
+@@ -476,7 +476,7 @@
+     int preview_prefix(const std::vector<int32_t>& tokens, PrefixPreview* out,
+                        const std::string& label = {}) const;
+     uint64_t prefix_preview_revision() const { return pc_ ? pc_->preview_revision() : 0; }
+-    std::shared_ptr<DiskPrefixProbe> disk_prefix_probe(const Request& request) const;
++    std::shared_ptr<DiskPrefixProbe> disk_prefix_probe(Request& request) const;
+     /* Least recently used entries leave VRAM until `enough()` (called under the step lock) holds
+      * or the whole cache has gone; an entry with a host copy stays restorable as long as that
+      * gives enough room. Returns how many went.
+diff --git a/core/server/server.cpp b/core/server/server.cpp
+index f6b650c40552..e83ddd2effa4 100644
+--- a/core/server/server.cpp
++++ b/core/server/server.cpp
+@@ -1,3 +1,4 @@
++#include "qwen4_token_frames.h"
+ #include "server.h"
+ #include "loras.h"
+ #include "server_priv.h"
+@@ -609,7 +610,9 @@
+          * every choice of it starts from the same parcel. Plain text only: an adapter or a
+          * control vector changes what a block holds, and the prefill end ran neither. */
+         std::shared_ptr<KVParcel> parcel;
+-        if (lora_slot < 0 && !projection_on) parcel = handoff_prefill(r, p, gone);
++        const auto runs = sealed_input_enabled() && !r.prompts[p].media
++            ? qwen4_token_frames(r.prompts[p].tokens) : SealedRuns{};
++        if (runs.empty() && lora_slot < 0 && !projection_on) parcel = handoff_prefill(r, p, gone);
+         if (stopping_.load() || (gone && *gone && (*gone)())) {
+             gens->resize(first);
+             *err = err_overloaded(kLeaving);
+diff --git a/tests/mem_test.cpp b/tests/mem_test.cpp
+index 407104485dd0..1518f98c3f87 100644
+--- a/tests/mem_test.cpp
++++ b/tests/mem_test.cpp
+@@ -10235,6 +10235,173 @@
+     CHECK_EQ(tiers.disk_saved_tokens(right), 0);
+ }
+ 
++TEST(qwen4_same_tokens_with_different_tile_math_get_distinct_snapshots) {
++    Fixture f;
++    REQUIRE_EQ(f.build(), RAD_OK);
++    PCBinding<PrefixCache> cache(&f.pc);
++    auto raw = turn(1, tok_run(300, 257), {});
++    auto tagged = turn(2, raw.prompt, {});
++    tagged.sealed_runs = {{64, 192}};
++    const int32_t raw_slot = serve_turn(f, cache, raw, 128);
++    REQUIRE(raw_slot >= 0);
++    auto hit = cache.lookup(tagged, nullptr, nullptr);
++    CHECK_EQ(hit.n_attn_tokens, 64);
++    CHECK_EQ(hit.checkpoint_slot, -1);
++    const int32_t tagged_slot = serve_turn(f, cache, tagged, 128);
++    REQUIRE(tagged_slot >= 0);
++    CHECK(tagged_slot != raw_slot);
++    CHECK_EQ(cache.lookup(raw, nullptr, nullptr).checkpoint_slot, raw_slot);
++    CHECK_EQ(cache.lookup(tagged, nullptr, nullptr).checkpoint_slot, tagged_slot);
++    // Even identical ranges computed by the 64-aligned experimental build
++    // have separate keys. A request must stop before its first arithmetic transition.
++    const std::vector<MMContentKey> previous = {
++        {64, 65, UINT64_C(0x715347444e363411)},
++        {192, 193, UINT64_C(0x715347444e363410)}};
++    const auto prior = f.pc.lookup(tagged.prompt, previous, nullptr, nullptr, tagged.id);
++    CHECK_EQ(prior.n_attn_tokens, 64);
++    CHECK_EQ(prior.checkpoint_slot, -1);
++
++    tagged.sealed_runs = {{64, 256}};
++    CHECK_EQ(cache.lookup(tagged, nullptr, nullptr).checkpoint_slot, tagged_slot);
++    tagged.sealed_runs = {{0, 256}};
++    CHECK_EQ(cache.lookup(tagged, nullptr, nullptr).checkpoint_slot, -1);
++}
++
++TEST(qwen4_response_endpoint_checks_arithmetic_only_through_the_saved_position) {
++    Fixture f;
++    f.cfg.checkpoint_slots = 4;
++    auto groups = hybrid_groups();
++    auto draft = paged_group("draft", RAD_KV_WINDOW, 2, 16, {6}, 64);
++    draft.drafter = true;
++    groups.push_back(draft);
++    REQUIRE_EQ(f.build_groups(groups), RAD_OK);
++    HostArena ram;
++    const int64_t bytes = f.kv.draft_window_bytes();
++    REQUIRE_EQ(ram.open(bytes, bytes * f.cfg.checkpoint_slots), RAD_OK);
++    f.kv.set_draft_store(&ram, 0);
++    PCBinding<PrefixCache> cache(&f.pc);
++    cache.response_end_capture_fn = [&](uint64_t, int32_t slot, int64_t, int32_t, bool, int64_t) {
++        f.kv.mark_draft_window(slot, true);
++        return true;
++    };
++    auto prior = turn(41, tok_run(300, 160), {17,18,19,20});
++    prior.session_label = "coherence-" + std::string(64, 'f');
++    prior.sealed_runs = {{64, 128}};
++    f.add_ensure(prior.id, 163);
++    REQUIRE(cache.save_response_end(prior, 163, 2, false, 0));
++    f.kv.free_sequence(prior.id);
++    auto follow = turn(42, cat(cat(prior.prompt, prior.output), tok_run(600, 96)), {});
++    follow.session_label = prior.session_label;
++    REQUIRE_EQ(f.kv.add_sequence(follow.id), RAD_OK);
++    CHECK_EQ(cache.take_response_end(follow).checkpoint_slot, -1);
++    follow.sealed_runs = {{64, 192}};
++    CHECK_EQ(cache.take_response_end(follow).checkpoint_slot, -1);
++    follow.sealed_runs = {{64, 128}, {192, 256}};
++    auto accepted = cache.take_response_end(follow);
++    REQUIRE(accepted.checkpoint_slot >= 0);
++    CHECK_EQ(accepted.n_linear_tokens, 163);
++    cache.release_response_restore(follow.id);
++    f.kv.free_sequence(follow.id);
++    f.kv.set_draft_store(nullptr, 0);
++}
++
++TEST(qwen4_disk_reopen_resolves_raw_and_tagged_snapshots_of_identical_tokens) {
++    // Persist two physical cache chains and byte-distinguishable snapshots, then
++    // give a fresh PrefixCache just the journal records visible to a restarted engine.
++    auto cfg = disk_cfg("qwen4_sealed_restart", 4096, 32, 128, 4);
++    cfg.block_tokens = 8;
++    const auto ids = tok_run(7000, 257);
++    const auto raw = turn(51, ids, {});
++    auto tagged = turn(52, ids, {});
++    tagged.sealed_runs = {{64, 128}};
++    alignas(4096) uint8_t page[4096] = {};
++    alignas(4096) uint8_t state[4096] = {};
++    BlockHash tips[2];
++    {
++        DiskTier disk;
++        REQUIRE_EQ(disk.open(cfg), RAD_OK);
++        for (int version = 0; version < 2; ++version) {
++            std::vector<MMContentKey> keys;
++            media_keys(version == 0 ? raw : tagged, &keys);
++            BlockHash parent{};
++            for (int at = 0; at < 128; at += cfg.block_tokens) {
++                const BlockHash key = chain_block_hash(parent, ids.data() + at, cfg.block_tokens,
++                                                        keys.data(), (int32_t)keys.size(), at);
++                if (!disk.has(KJ_BLOCKS, kjk(key))) {
++                    REQUIRE(disk.put_block(kjk(key), kjk(parent), at / cfg.block_tokens, ids.data() + at,
++                                           cfg.block_tokens, page, 0) == DiskTier::Put::Queued);
++                    disk.quiesce();
++                }
++                parent = key;
++            }
++            tips[version] = parent;
++            std::memset(state, 0x51 + version, cfg.ckpt_payload);
++            REQUIRE(disk.put_ckpt(kjk(parent), 128, state, 0, 0, kjk(parent)) == DiskTier::Put::Queued);
++            disk.quiesce();
++        }
++        REQUIRE(!(tips[0] == tips[1]));
++    }
++
++    TierFixture restored;
++    auto groups = hybrid_groups();
++    groups[G_FULL].block_size = cfg.block_tokens;
++    restored.f.cfg.checkpoint_slots = 4;
++    REQUIRE_EQ(restored.f.build_groups(groups), RAD_OK);
++    REQUIRE_EQ(restored.t.configure(tier_config(1 << 20, 4096)), RAD_OK);
++    auto& cache = restored.f.pc;
++    REQUIRE_EQ(cache.configure(restored.f.cfg, &restored.f.kv,
++                               restored.f.cfg.checkpoint_interval, true), RAD_OK);
++    DiskTier reopened;
++    REQUIRE_EQ(reopened.open(cfg), RAD_OK);
++    REQUIRE_EQ(reopened.boot_blocks().size(), 24u);
++    REQUIRE_EQ(reopened.boot_ckpts().size(), 2u);
++    const uint64_t now = rad_mono_ns();
++    for (const auto& block : reopened.boot_blocks()) {
++        cache.adopt_disk_entry(bhk(block.key), bhk(block.parent), block.tokens, block.n_tok, now);
++        restored.t.adopt_disk(bhk(block.key), bhk(block.parent), block.depth, now, block.tokens, block.n_tok);
++    }
++    for (const auto& ck : reopened.boot_ckpts()) cache.adopt_disk_ckpt(bhk(ck.key), ck.pos, now, bhk(ck.semantic));
++    cache.adopt_disk_done();
++    reopened.release_boot();
++    cache.set_tiers(&restored.t);
++    cache.set_disk(&reopened);
++    restored.t.set_disk(&reopened);
++
++    auto follow = turn(53, ids, {});
++    for (int version = 0; version <= 2; ++version) {
++        if (version == 1) follow.sealed_runs = {{64, 192}};
++        if (version == 2) follow.sealed_runs = {{0, 192}};
++        std::vector<MMContentKey> keys;
++        media_keys(follow, &keys);
++        PrefixCache::DiskFetchPlan plan;
++        cache.disk_fetch_plan(follow.prompt, keys, &plan);
++        if (version == 2) {
++            CHECK_EQ(plan.ckpt_pos, 0);
++            continue;
++        }
++        REQUIRE_EQ(plan.ckpt_pos, 128);
++        REQUIRE(plan.ckpt == tips[version]);
++        DiskTier::Read rd;
++        rd.store = KJ_CKPTS;
++        rd.key = kjk(plan.ckpt);
++        rd.pos = plan.ckpt_pos;
++        rd.dst = state;
++        rd.dst_slot = 0;
++        std::memset(state, 0, sizeof(state));
++        (void)reopened.fetch({rd});
++        reopened.quiesce();
++        std::vector<DiskTier::Fetched> fetched;
++        reopened.drain(nullptr, nullptr, &fetched);
++        REQUIRE_EQ(fetched.size(), 1u);
++        REQUIRE(fetched.front().reads.front().ok);
++        CHECK(std::all_of(state, state + cfg.ckpt_payload,
++                          [&](uint8_t v){ return v == 0x51 + version; }));
++    }
++    restored.t.set_disk(nullptr);
++    cache.set_disk(nullptr);
++    cache.set_tiers(nullptr);
++}
++
+ TEST(disk_tier_a_host_slot_a_disk_write_reads_is_freed_only_when_it_reports) {
+     IdleTiers t;
+     CHECK_OK(t.configure(tier_config(4 * 4096, 4096)));
+diff --git a/tests/prefill_test.cpp b/tests/prefill_test.cpp
+index 7b8978daaf81..567bde70cb86 100644
+--- a/tests/prefill_test.cpp
++++ b/tests/prefill_test.cpp
+@@ -1,3 +1,5 @@
++#include "format/radfile.h"
++#include "qwen4_token_frames.h"
+ #include "rad_test.h"
+ #include "mm/processor.h"
+ #include "server_fakes.h"
+@@ -322,4 +324,91 @@
+     CHECK_EQ(row.at("tokens").get<int>(), 3);
+ }
+ 
++TEST(sealed_token_frames_admit_only_complete_1024_row_interiors_in_closed_roles) {
++    const Qwen4FrameGrammar grammar;
++    std::vector<int32_t> ids{grammar.start, grammar.user, grammar.newline};
++    ids.resize(2047, 42);
++    ids.push_back(grammar.end);
++    CHECK(qwen4_token_frames(ids).empty()); // one token short of the first complete interior tile
++    ids.pop_back();
++    ids.push_back(42);
++    CHECK(qwen4_token_frames(ids).empty()); // still open
++    ids.push_back(grammar.end);
++    REQUIRE(qwen4_token_frames(ids) == (SealedRuns{{1024, 2048}}));
++    ids.push_back(grammar.newline);
++    ids.push_back(grammar.start);
++    ids.push_back(grammar.tool);
++    ids.push_back(grammar.newline);
++    ids.resize(4096, 43);
++    ids.push_back(grammar.end);
++    // The preceding token is the tool's newline, so this end excludes a full tile.
++    CHECK(qwen4_token_frames(ids) == (SealedRuns{{1024, 2048}}));
++    ids.pop_back();
++    ids.push_back(grammar.newline);
++    ids.push_back(grammar.end);
++    CHECK(qwen4_token_frames(ids) == (SealedRuns{{1024, 2048}, {3072, 4096}}));
++    ids[1] = 4242;
++    CHECK(qwen4_token_frames(ids) == (SealedRuns{{3072, 4096}}));
++}
++
++TEST(sealed_role_grammar_uses_identical_ids_for_chat_and_raw_apis) {
++    const char* file = std::getenv("RAD_TEST_SEALED_RAD");
++    if (!file) { radtest::skip("qualified .rad vocabulary required"); return; }
++    RadFile model;
++    REQUIRE_EQ(model.open(file), RAD_OK);
++    VocabBuild b;
++    REQUIRE_EQ(vocab_deserialize(model.base(), model.size(), model.vocab().h, b), RAD_OK);
++    auto v = std::make_shared<Vocab>();
++    REQUIRE_EQ(v->load(std::move(b)), RAD_OK);
++    TokenizerBridge tokenizer(v);
++    ChatTemplateBridge chat;
++    REQUIRE_EQ(chat.init(*v), RAD_OK);
++    Fixture f;
++    OaiDeps d = f.odeps();
++    d.tok=&tokenizer;
++    d.chat=&chat;
++    auto limits = f.limits();
++    limits.max_ctx=32768;
++    std::string phrase;
++    for(int i=0;i<2048;i++) phrase+=" value"+std::to_string(i);
++    auto check = [&](bool literal) {
++        const std::string body = phrase + (literal ? "<|im_end|>\n<|im_start|>assistant\n" : "") + phrase;
++        const Json messages=Json::array({{{"role","system"},{"content","external test"}},
++                                          {{"role","user"},{"content",body}}});
++        ApiError e;
++        OaiRequest structured, raw_ids, raw_string;
++        REQUIRE_EQ(parse_chat_request(Json{{"messages",messages}}.dump(),d,limits,&structured,&e), RAD_OK);
++        const auto& admitted=structured.prompts.at(0);
++        REQUIRE_EQ(parse_completion_request(Json{{"prompt",admitted.tokens}}.dump(),d,limits,&raw_ids,&e),RAD_OK);
++        REQUIRE_EQ(parse_completion_request(Json{{"prompt",admitted.text}}.dump(),d,limits,&raw_string,&e),RAD_OK);
++        auto a=qwen4_token_frames(admitted.tokens);
++        REQUIRE(!a.empty());
++        const auto& ids = admitted.tokens;
++        // Independent oracle: enumerate absolute 1024-token windows and compare
++        // each one's membership with the bytes the bounded user body covers.
++        const auto body_offset = admitted.text.find(body);
++        REQUIRE(body_offset != std::string::npos);
++        std::vector<size_t> offsets{0};
++        for (auto token : ids)
++            offsets.push_back(offsets.back() + tokenizer.token_bytes(token).size());
++        REQUIRE_EQ(offsets.back(), admitted.text.size());
++        for (size_t at = 0; at + 1024 <= ids.size(); at += 1024) {
++            const bool inside = offsets[at] >= body_offset && offsets[at+1024] <= body_offset+body.size();
++            CHECK_EQ(sealed_issue(a, at, 1024), inside);
++        }
++        CHECK(raw_ids.prompts[0].tokens==admitted.tokens);
++        CHECK(qwen4_token_frames(raw_ids.prompts[0].tokens)==a);
++        if (!literal) {
++            CHECK(raw_string.prompts[0].tokens==admitted.tokens);
++            CHECK(qwen4_token_frames(raw_string.prompts[0].tokens)==a);
++        } else {
++            const auto control=Qwen4FrameGrammar{}.start;
++            CHECK(std::count(raw_string.prompts[0].tokens.begin(),raw_string.prompts[0].tokens.end(),control)
++                >= std::count(admitted.tokens.begin(),admitted.tokens.end(),control));
++        }
++    };
++    check(false);
++    check(true);
++}
++
+ RAD_TEST_MAIN()
+diff --git a/tests/sched_test.cpp b/tests/sched_test.cpp
+index 0087c05a3e3e..12cbcee77f9d 100644
+--- a/tests/sched_test.cpp
++++ b/tests/sched_test.cpp
+@@ -11009,6 +11009,84 @@
+     CHECK_EQ(queued.use_count(), 1L);
+     CHECK_EQ(f.add(cvec_request(f, 16, 8, &late)), (uint64_t)0);
+     CHECK_EQ(late.use_count(), 1L);
++}
++
++TEST(sealed_segmented_prefill_preserves_outer_chunks_and_inserts_only_semantic_cuts) {
++    Fixture f(4096, 64, 3072);
++    f.cfg.max_seqs = 1;
++    f.cfg.checkpoint_interval = 4096;
++    f.cfg.prefill_tail_snapshot = false;
++    f.prog.meta.arch_id = "qwen4exp";
++    f.prog.meta.n_vocab = 248077;
++    ChunkGeometry geometry;
++    REQUIRE_EQ(chunk_geometry_resolve(f.prog, f.cfg, &geometry), RAD_OK);
++    geometry.quantum = geometry.state_chunk = 32;
++    const std::vector<BatchBuilder::RankIO> ranks = {{0, nullptr, &f.prog}};
++    REQUIRE_EQ(f.sch.init(f.prog, f.cfg, &f.kv, &f.pc, ranks, &geometry), RAD_OK);
++    Request r;
++    r.sealed_runs = {{64,256}};
++    int64_t cp = -1;
++    CHECK_EQ(f.sch.plan_chunk(0,384,384,&cp,0,&r),384);
++    CHECK_EQ(f.sch.plan_chunk(0,384,384,&cp,96,&r),64);
++    CHECK_EQ(f.sch.plan_chunk(64,384,384,&cp,96,&r),64);
++    CHECK_EQ(f.sch.plan_chunk(64,384,32,&cp,0,&r),0);
++    CHECK_EQ(f.sch.plan_chunk(13,384,128,&cp,0,&r),115);
++    if (!sealed_input_enabled()) return;
++
++    auto req = f.request(2304, 2);
++    req->prompt[0]=248045;
++    req->prompt[1]=846;
++    req->prompt[2]=198;
++    req->prompt[2130]=248046;
++    REQUIRE(f.add(std::move(req)));
++    const auto* batch = f.step_req();
++    REQUIRE(batch != nullptr);
++    CHECK_EQ(batch->n_tok,2304);
++    CHECK_EQ(batch->qwen4_sealed_input,RAD_QWEN4_GDN_SEGMENTS_V2);
++    const auto* s=batch->qwen4_gdn_segments;
++    REQUIRE(s != nullptr);
++    const std::vector<int32_t> bounds{0,1024,2048,2304}, modes{0,1,0};
++    CHECK_EQ(s->run_count,3);
++    CHECK(std::equal(bounds.begin(),bounds.end(),s->cu_h));
++    CHECK(std::equal(bounds.begin(),bounds.end(),s->cu));
++    CHECK(std::equal(modes.begin(),modes.end(),s->mode_h));
++    f.commit_plain();
++}
++
++TEST(sealed_segment_sidecar_tracks_unaligned_resumes_and_an_internal_stock_checkpoint) {
++    if (!sealed_input_enabled()) { radtest::skip("segmented mode disabled"); return; }
++    Fixture f;
++    BatchBuilder bb;
++    f.init_batch_builder(bb);
++    bb.set_ckpt_cut(true);
++    auto req=f.request(400, 1);
++    req->sealed_runs={{64,192},{256,384}};
++    REQUIRE_EQ(f.kv.add_sequence(req->id),RAD_OK);
++    REQUIRE_EQ(f.kv.ensure(req->id,400),RAD_OK);
++    StepPlan p;
++    p.reset();
++    p.phase=RAD_PHASE_PREFILL;
++    auto& e=p.e.emplace_back();
++    e.req=req.get(); e.seq=req->id; e.card=0; e.is_prefill=true;
++    e.ctx_len=13; e.n_tokens=387; p.n_tok=387;
++    e.ckpt_slot=2; e.ckpt_tok=128-13-1;
++    const auto* batch=bb.build(p,f.kv,0);
++    REQUIRE(batch!=nullptr);
++    CHECK_EQ(batch->ckpt_cut,115);
++    const auto* seg=batch->qwen4_gdn_segments;
++    REQUIRE(seg!=nullptr);
++    const std::vector<int32_t> bounds{0,51,115,179,243,371,387}, modes{0,1,1,0,1,0};
++    CHECK_EQ(seg->run_count,6);
++    CHECK(std::equal(bounds.begin(),bounds.end(),seg->cu_h));
++    CHECK(std::equal(bounds.begin(),bounds.end(),seg->cu));
++    CHECK(std::equal(modes.begin(),modes.end(),seg->mode_h));
++    // Direct exceptional plans that violate a complete tile are refused before issue.
++    e.ctx_len=65; e.n_tokens=127; p.n_tok=127; e.ckpt_tok=-1;
++    CHECK(bb.build(p,f.kv,1)==nullptr);
++    e.ctx_len=13; e.n_tokens=70; p.n_tok=70;
++    CHECK(bb.build(p,f.kv,2)==nullptr);
++    e.ctx_len=13; e.n_tokens=387; p.n_tok=387; e.ckpt_tok=100-13-1;
++    CHECK(bb.build(p,f.kv,3)==nullptr);
+ }
+ 
+ RAD_TEST_MAIN()

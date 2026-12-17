@@ -1,0 +1,35 @@
+{
+  "resident_at_utc": "2026-12-07T00:10:45Z",
+  "model": "qwen4-35b-a3b-uncensored",
+  "service": "qwen4-radiance.service",
+  "systemd_invocation": "3965cd39ea4942f2b7f9ca3fa7da7ba9",
+  "image_id": "826c012a86a9ed49ab31f29d63da7af36f2e8eefe655929972a2b5b06926fe78",
+  "live_sha256": {
+    "radiance": "7a889ea974ea8ddbc5b3fd552af5c38f39f02f4aa8e3ec8834ec4adf6a3ff7ee",
+    "qwen4exp_fp8.so": "d18b96dea80b239ec37f3440b4d184ff7fc81b6cd01bec7e6175395604bbfacd",
+    "libr4d.so": "8dbbcaad24b75d73f6fab93cbb57ba5df9411812276e54b10223d80014fe0257",
+    "radiance.yaml": "d09e34417aa8e1603be7be6b5d4afdc593aac9533dcfb8305fa5399a88aa76f3"
+  },
+  "snapshot_tier_fingerprint": "04474789f0b16a3abd49dc38666297ba9ec9c3e2b74c5b37191fcc178574c246",
+  "qualification": "qwen4-speed-recovery-20261206.json",
+  "pi_checks": {
+    "existing_connector_attached": true,
+    "no_install_model_discovery": true,
+    "fleet_policy_and_scheduling": true,
+    "completion_endpoint": "http://127.0.0.1:18084/v1/chat/completions",
+    "synthetic_two_turn_probe": {
+      "first_prompt_tokens": 4048,
+      "first_generated_tokens": 600,
+      "first_cached_tokens": 0,
+      "followup_prompt_tokens": 4666,
+      "followup_shared_prefix_tokens": 4648,
+      "followup_cached_tokens": 4647,
+      "followup_prefilled_tokens": 19
+    }
+  },
+  "rollback": {
+    "gpu_host_service_backup": "~/.local/share/qwen-r9700/qwen4-radiance/rollback-segmented-vNdA92EW",
+    "prior_image_id": "a523e1b97667482c5f5d848b457ffd715106284b8ae17bcb58431dee3de5e0de",
+    "snapshot_directory": "/mnt/ai-nvme/qwen/qwen4-snapshots-dflash2-fixed.u3p75uhu"
+  }
+}

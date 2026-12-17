@@ -1,0 +1,963 @@
+diff --git a/core/engine.cpp b/core/engine.cpp
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -6107,6 +6107,8 @@
+         for (const KVGroupInfo& kg : ranks_[0]->program.kv_groups)
+             if (kg.block_size > 0) { o.kv_block_size = kg.block_size; break; }
+         o.prefix_cache = cfg_.prefix_cache;
++        o.generated_token_continuation = cfg_.prefix_cache && cfg_.checkpoint_response_end &&
++            meta_.arch_id && std::strcmp(meta_.arch_id, "qwen4exp") == 0;
+         o.prefix_cache_mib = cfg_.prefix_cache_mib;
+     }
+     o.model_path = cfg_.model;
+diff --git a/core/server/generated_continuation.h b/core/server/generated_continuation.h
+new file mode 100644
+--- /dev/null
++++ b/core/server/generated_continuation.h
+@@ -0,0 +1,232 @@
++#pragma once
++
++#include "mm/processor.h"
++#include "qwen4_token_frames.h"
++#include "server/oai.h"
++
++#include <algorithm>
++#include <limits>
++#include <optional>
++#include <span>
++
++namespace rad::server {
++
++/* Keep the processor's identity and geometry without retaining its pixels or encoder rows. */
++struct GeneratedContinuationMedia {
++    int32_t tok = -1;
++    size_t tokens = 0;
++    uint64_t key_hi = 0, key_lo = 0;
++    mm::Kind kind = mm::Kind::Image;
++    int32_t grid_t = 0, grid_h = 0, grid_w = 0;
++    int64_t patches = 0, patch_dim = 0;
++    struct Run {
++        int32_t offset = 0, length = 0, width = 0, first_row = 0, advance = 0;
++        bool flat = false;
++        bool operator==(const Run&) const = default;
++    };
++    std::vector<Run> runs;
++
++    bool same_item(const GeneratedContinuationMedia& other) const {
++        return tokens == other.tokens && key_hi == other.key_hi && key_lo == other.key_lo &&
++               kind == other.kind && grid_t == other.grid_t && grid_h == other.grid_h &&
++               grid_w == other.grid_w && patches == other.patches && patch_dim == other.patch_dim &&
++               runs == other.runs;
++    }
++};
++
++inline std::vector<GeneratedContinuationMedia> generated_continuation_media(const PromptInput& prompt) {
++    if (!prompt.media) return {};
++    std::vector<GeneratedContinuationMedia> result;
++    result.reserve(prompt.media->items.size());
++    size_t previous_end = 0;
++    for (const auto& placed : prompt.media->items) {
++        if (!placed.item || placed.tok < 0) return {};
++        const auto& item = *placed.item;
++        const size_t begin = placed.tok;
++        if (begin < previous_end || begin > prompt.tokens.size() ||
++            item.expand.empty() || item.expand.size() > prompt.tokens.size() - begin ||
++            (!item.key_hi && !item.key_lo) ||
++            !std::equal(item.expand.begin(), item.expand.end(), prompt.tokens.begin() + begin))
++            return {};
++        previous_end = begin + item.expand.size();
++        auto& identity = result.emplace_back();
++        identity.tok = placed.tok;
++        identity.tokens = item.expand.size();
++        identity.key_hi = item.key_hi;
++        identity.key_lo = item.key_lo;
++        identity.kind = item.kind;
++        identity.grid_t = item.grid_t;
++        identity.grid_h = item.grid_h;
++        identity.grid_w = item.grid_w;
++        identity.patches = item.n_patch;
++        identity.patch_dim = item.patch_dim;
++    }
++    for (const auto& run : prompt.media->rope.runs) {
++        if (run.item < 0 || (size_t)run.item >= result.size()) return {};
++        auto& identity = result[(size_t)run.item];
++        const int64_t offset = (int64_t)run.tok - identity.tok;
++        const int64_t advance = (int64_t)run.tok + run.n + run.shift - run.base;
++        if (offset < 0 || (size_t)offset >= identity.tokens || run.n <= 0 ||
++            (size_t)run.n > identity.tokens - (size_t)offset || run.w <= 0 || run.row0 < 0 ||
++            advance <= 0 || advance > std::numeric_limits<int32_t>::max())
++            return {};
++        identity.runs.push_back({(int32_t)offset, run.n, run.w, run.row0, (int32_t)advance, run.flat});
++    }
++    if (std::ranges::any_of(result, [](const auto& item) { return item.runs.empty(); })) return {};
++    return result;
++}
++
++struct GeneratedContinuationSplice {
++    size_t canonical_prefix_end = 0;
++    int64_t delta = 0;
++    std::vector<int32_t> media_positions;
++};
++
++namespace generated_continuation_detail {
++
++/* A differing ordinary token may have to be compared across several tokens on the other side.
++ * The Qwen4 tokenizer's ByteLevel pieces concatenate directly, including partial UTF-8 bytes.
++ * Control tokens produce no reply bytes and can only match by ID at a shared token boundary. */
++struct TextCursor {
++    explicit TextCursor(std::span<const int32_t> input) : tokens(input) {}
++
++    std::span<const int32_t> tokens;
++    size_t next = 0;
++    std::string piece;
++    size_t consumed = 0;
++
++    bool at_boundary() const { return consumed == piece.size(); }
++    bool at_end() const { return at_boundary() && next == tokens.size(); }
++    bool load(const ITokenizer& tokenizer) {
++        if (!at_boundary()) return true;
++        if (next == tokens.size()) return false;
++        piece = tokenizer.reply_bytes(tokens[next++]);
++        consumed = 0;
++        return !piece.empty();
++    }
++    std::string_view remaining() const { return std::string_view(piece).substr(consumed); }
++};
++
++inline std::optional<size_t> match_text(const ITokenizer& tokenizer,
++                                        std::span<const int32_t> previous,
++                                        std::span<const int32_t> canonical) {
++    TextCursor left{previous}, right{canonical};
++    while (!left.at_end()) {
++        if (right.at_end()) return std::nullopt;
++        if (left.at_boundary() && right.at_boundary() &&
++            left.tokens[left.next] == right.tokens[right.next]) {
++            ++left.next;
++            ++right.next;
++            continue;
++        }
++        if (!left.load(tokenizer) || !right.load(tokenizer)) return std::nullopt;
++        const auto a = left.remaining(), b = right.remaining();
++        const size_t bytes = std::min(a.size(), b.size());
++        if (a.substr(0, bytes) != b.substr(0, bytes)) return std::nullopt;
++        left.consumed += bytes;
++        right.consumed += bytes;
++    }
++    if (!right.at_boundary()) return std::nullopt;
++    return right.next;
++}
++
++inline bool placed_within(const GeneratedContinuationMedia& item, size_t begin, size_t size) {
++    return item.tok >= 0 && (size_t)item.tok >= begin && (size_t)item.tok <= size &&
++           item.tokens > 0 && item.tokens <= size - (size_t)item.tok;
++}
++
++}  // namespace generated_continuation_detail
++
++inline std::optional<GeneratedContinuationSplice>
++find_generated_continuation(const ITokenizer& tokenizer, const std::vector<int32_t>& previous,
++                            const std::vector<GeneratedContinuationMedia>& previous_media,
++                            const PromptInput& canonical, int64_t max_context) {
++    using namespace generated_continuation_detail;
++    const Qwen4FrameGrammar grammar;
++    if (previous.empty() || previous.back() != grammar.end || tokenizer.eos() != grammar.end ||
++        tokenizer.token_bytes(grammar.end) != "<|im_end|>" ||
++        !tokenizer.reply_bytes(grammar.end).empty() ||
++        previous.size() > (size_t)std::numeric_limits<int32_t>::max() ||
++        canonical.tokens.size() > (size_t)std::numeric_limits<int32_t>::max())
++        return std::nullopt;
++
++    const auto current_media = generated_continuation_media(canonical);
++    if ((canonical.media && current_media.size() != canonical.media->items.size()) ||
++        previous_media.size() > current_media.size())
++        return std::nullopt;
++    const std::span<const int32_t> old_ids(previous), new_ids(canonical.tokens);
++    size_t old_begin = 0, new_begin = 0;
++    GeneratedContinuationSplice splice;
++    splice.media_positions.reserve(current_media.size());
++    for (size_t i = 0; i < previous_media.size(); ++i) {
++        const auto& old_item = previous_media[i];
++        const auto& new_item = current_media[i];
++        if (!placed_within(old_item, old_begin, old_ids.size() - 1) ||
++            !placed_within(new_item, new_begin, new_ids.size()) || !old_item.same_item(new_item))
++            return std::nullopt;
++        const size_t new_text = new_item.tok - new_begin;
++        if (match_text(tokenizer, old_ids.subspan(old_begin, old_item.tok - old_begin),
++                       new_ids.subspan(new_begin, new_text)) != new_text ||
++            !std::ranges::equal(old_ids.subspan(old_item.tok, old_item.tokens),
++                                new_ids.subspan(new_item.tok, new_item.tokens)))
++            return std::nullopt;
++        splice.media_positions.push_back(old_item.tok);
++        old_begin = old_item.tok + old_item.tokens;
++        new_begin = new_item.tok + new_item.tokens;
++    }
++
++    size_t new_limit = new_ids.size();
++    if (current_media.size() > previous_media.size()) {
++        const auto& next = current_media[previous_media.size()];
++        if (!placed_within(next, new_begin, new_ids.size())) return std::nullopt;
++        new_limit = next.tok;
++    }
++    const auto matched = match_text(tokenizer, old_ids.subspan(old_begin),
++                                    new_ids.subspan(new_begin, new_limit - new_begin));
++    if (!matched) return std::nullopt;
++    const size_t cut = new_begin + *matched;
++    /* The replayed EOS must close the previous turn, followed by a new user or tool frame. */
++    if (new_limit - cut < 3 || new_ids[cut] != grammar.newline || new_ids[cut + 1] != grammar.start ||
++        (new_ids[cut + 2] != grammar.user && new_ids[cut + 2] != grammar.tool))
++        return std::nullopt;
++    splice.canonical_prefix_end = cut;
++    splice.delta = (int64_t)old_ids.size() - (int64_t)cut;
++    const int64_t input_tokens = (int64_t)new_ids.size() + splice.delta;
++    if (input_tokens > std::numeric_limits<int32_t>::max() ||
++        (max_context > 0 && input_tokens >= max_context))
++        return std::nullopt;
++    new_begin = cut;
++    for (size_t i = previous_media.size(); i < current_media.size(); ++i) {
++        const auto& item = current_media[i];
++        if (!placed_within(item, new_begin, new_ids.size())) return std::nullopt;
++        splice.media_positions.push_back((int32_t)(item.tok + splice.delta));
++        new_begin = item.tok + item.tokens;
++    }
++    return splice;
++}
++
++/* Apply only to the canonical input used to find the splice. The caller maps attribution ranges
++ * once it has checked that they are on the retained suffix. */
++inline void apply_generated_continuation(const std::vector<int32_t>& previous,
++                                         const GeneratedContinuationSplice& splice,
++                                         PromptInput* prompt) {
++    std::vector<int32_t> tokens;
++    tokens.reserve((int64_t)prompt->tokens.size() + splice.delta);
++    tokens.insert(tokens.end(), previous.begin(), previous.end());
++    tokens.insert(tokens.end(), prompt->tokens.begin() + splice.canonical_prefix_end, prompt->tokens.end());
++    prompt->tokens = std::move(tokens);
++    if (prompt->history_end > 0 && prompt->history_end >= (int64_t)splice.canonical_prefix_end)
++        prompt->history_end += splice.delta;
++    else
++        prompt->history_end = 0;
++    if (prompt->media) {
++        auto media = std::make_shared<mm::PromptMedia>();
++        media->items = prompt->media->items;
++        for (size_t i = 0; i < media->items.size(); ++i)
++            media->items[i].tok = splice.media_positions[i];
++        media->layout();
++        prompt->media = std::move(media);
++    }
++}
++
++}  // namespace rad::server
+diff --git a/core/server/oai.h b/core/server/oai.h
+--- a/core/server/oai.h
++++ b/core/server/oai.h
+@@ -163,6 +163,9 @@
+     int64_t     t_received_ns = -1;   /* HttpRequest::t_received_ns, for timings' ttft and total */
+     bool parse_tools = false;
+     bool chat_scheduling = false;
++    bool capture_generated_history = false;
++    const char* generated_history_decision = nullptr;
++    size_t generated_history_tokens = 0;
+     /* The reply parser this request's render produced. Per request, not per server: it binds the
+      * model's format to the tools this call sent, so concurrent requests may need different
+      * parsers. */
+diff --git a/core/server/prefill.cpp b/core/server/prefill.cpp
+--- a/core/server/prefill.cpp
++++ b/core/server/prefill.cpp
+@@ -193,6 +193,10 @@
+     const int64_t start = sink.t_start_ns(), first = sink.t_first_token_ns(), last = sink.t_last_token_ns();
+     const int64_t admitted = sink.t_admitted_ns(), ready = sink.t_prompt_ready_ns();
+     Json result = {{"version", 1}};
++    if (request.generated_history_decision) {
++        result["generated_history"] = request.generated_history_decision;
++        result["generated_history_tokens"] = request.generated_history_tokens;
++    }
+     if (request.t_received_ns >= 0 && start >= request.t_received_ns)
+         result["body_to_sink_ms"] = (start - request.t_received_ns) * 1e-6;
+     if (request.prompts.size() == 1) {
+diff --git a/core/server/server.cpp b/core/server/server.cpp
+index 5e6df97..61f388e 100644
+--- a/core/server/server.cpp
++++ b/core/server/server.cpp
+@@ -3,6 +3,7 @@
+ #include "loras.h"
+ #include "server_priv.h"
+ #include "front.h"
++#include "generated_continuation.h"
+ #include "prefill.h"
+ #include "sched/chat_scheduling.h"
+ 
+@@ -996,7 +997,7 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
+             progress = true;
+             for (size_t i = 0; i < n; ++i) {
+                 g.think.push(r.sp.reasoning, buf[i].token);
+-                if (r.shape == ApiShape::LlamaNative || r.return_tokens)
++                if (r.shape == ApiShape::LlamaNative || r.return_tokens || r.capture_generated_history)
+                     g.tokens.push_back(buf[i].token);
+                 std::string piece = g.detok->push(buf[i].token);
+                 if (!piece.empty()) g.text += piece;
+@@ -1912,6 +1913,8 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
+     };
+ 
+     res.on_close = [self, st](bool ok) {
++        if (st->r.capture_generated_history)
++            self->finish_generated_history(st->r, ok && st->done_sent ? &st->gens.front() : nullptr);
+         if (!st->done_sent) {
+             /* The peer went away or the write failed: cancel now so the blocks are freed. */
+             self->cancel_all(st->gens, true);
+@@ -2017,10 +2020,12 @@ HttpResponse Server::handle_cache_preview(const HttpRequest& req) {
+         return refuse(err_not_implemented("cache preview supports the base model without adapters "
+                                           "or control vectors"));
+ 
++    r.chat_scheduling = scheduled_chat(req, r);
++    prepare_generated_history(r, true);
+     const auto& prompt = r.prompts.front();
+     const auto& tokens = prompt.tokens;
+     PrefixPreview result;
+-    const auto label = scheduled_chat(req, r) ? r.session_label : std::string{};
++    const auto label = r.chat_scheduling ? r.session_label : std::string{};
+     const int status = deps_.sched->preview_prefix(tokens, &result, label, prompt.media.get());
+     if (status == RAD_E_STATE) {
+         err.status = 503;
+@@ -2105,13 +2110,134 @@ bool Server::scheduled_chat(const HttpRequest& req, const OaiRequest& r) const {
+         deps_.front && deps_.front->caller_is_operator(req);
+ }
+ 
++struct Server::GeneratedHistory {
++    std::vector<int32_t> tokens;
++    std::vector<GeneratedContinuationMedia> media;
++    int32_t image_mode, image_base_size, image_size;
++};
++
++static constexpr size_t kGeneratedHistoryChats = 8;
++static constexpr size_t kGeneratedHistoryTokens = 1u << 20;
++
++void Server::prepare_generated_history(OaiRequest& r, bool preview) {
++    if (!opt_.generated_token_continuation || !r.chat_scheduling || r.model != opt_.model_id ||
++        (!preview && !r.stream) || r.ignore_eos || r.n_client_stops || !r.continued.empty() ||
++        !r.control_vector_name.empty() || !r.control_vector_name2.empty() ||
++        deps_.tok->eos() != Qwen4FrameGrammar{}.end ||
++        r.control_vector > 0 || (r.control_vector < 0 && deps_.control_vector.get_default &&
++                                deps_.control_vector.get_default())) return;
++    auto& prompt = r.prompts.front();
++    if (prompt.tokens.size() >= kGeneratedHistoryTokens) return;
++
++    std::shared_ptr<const GeneratedHistory> previous;
++    {
++        std::lock_guard guard(generated_history_mu_);
++        auto slot = generated_history_.find(r.session_label);
++        if (!preview && slot == generated_history_.end()) {
++            if (generated_history_.size() >= kGeneratedHistoryChats) {
++                auto victim = generated_history_.end();
++                for (auto it = generated_history_.begin(); it != generated_history_.end(); ++it) {
++                    if (!it->second.active && (victim == generated_history_.end() ||
++                        it->second.last_used < victim->second.last_used)) victim = it;
++                }
++                if (victim == generated_history_.end()) return;
++                generated_history_.erase(victim);
++            }
++            slot = generated_history_.try_emplace(r.session_label).first;
++        }
++        if (slot == generated_history_.end()) return;
++        auto& entry = slot->second;
++        if (!preview) {
++            entry.last_used = ++generated_history_clock_;
++            entry.overlapped |= ++entry.active > 1;
++            r.capture_generated_history = true;
++        }
++        if (entry.overlapped || entry.active > (preview ? 0u : 1u)) {
++            r.generated_history_decision = "overlap";
++            return;
++        }
++        previous = entry.history;
++    }
++    r.generated_history_decision = "no_completed_history";
++    if (!previous) return;
++    r.generated_history_decision = "history_changed";
++    if (!previous->media.empty() && (r.image_mode != previous->image_mode ||
++        r.image_base_size != previous->image_base_size || r.image_size != previous->image_size)) return;
++    auto splice = find_generated_continuation(*deps_.tok, previous->tokens, previous->media,
++                                               prompt, 0);
++    if (!splice) return;
++    const int64_t adjusted = (int64_t)prompt.tokens.size() + splice->delta;
++    if (adjusted > (int64_t)kGeneratedHistoryTokens ||
++        (opt_.max_ctx > 0 && adjusted >= opt_.max_ctx)) {
++        r.generated_history_decision = "context_limit";
++        return;
++    }
++    if (splice->canonical_prefix_end == previous->tokens.size() &&
++        std::equal(previous->tokens.begin(), previous->tokens.end(), prompt.tokens.begin())) {
++        r.generated_history_decision = "already_exact";
++        r.generated_history_tokens = previous->tokens.size();
++        return;
++    }
++
++    auto& attribution = prompt.prefill;
++    if ((attribution.prefix && attribution.prefix < splice->canonical_prefix_end) ||
++        (attribution.suffix && prompt.tokens.size() - attribution.suffix < splice->canonical_prefix_end) ||
++        std::any_of(attribution.ranges.begin(), attribution.ranges.end(), [&](const PrefillRange& range) {
++            return range.first != range.last && range.first < splice->canonical_prefix_end;
++        })) {
++        r.generated_history_decision = "attribution_crosses_boundary";
++        return;
++    }
++    apply_generated_continuation(previous->tokens, *splice, &prompt);
++    if (attribution.prefix) attribution.prefix = (size_t)((int64_t)attribution.prefix + splice->delta);
++    for (auto& range : attribution.ranges) {
++        if (range.first == range.last) continue;
++        range.first = (size_t)((int64_t)range.first + splice->delta);
++        range.last = (size_t)((int64_t)range.last + splice->delta);
++    }
++    if (!preview && opt_.max_ctx > 0)
++        r.max_tokens = (int32_t)std::min<int64_t>(r.max_tokens, opt_.max_ctx - adjusted);
++    r.generated_history_decision = "sampled_prefix_preserved";
++    r.generated_history_tokens = previous->tokens.size();
++}
++
++void Server::finish_generated_history(const OaiRequest& r, const Generation* completed) {
++    std::shared_ptr<GeneratedHistory> history;
++    const auto& prompt = r.prompts.front();
++    if (completed && completed->finish == Finish::Stop && !completed->tokens.empty() &&
++        completed->tokens.back() == deps_.tok->eos() &&
++        (int64_t)completed->tokens.size() == completed->sink->n_produced() &&
++        (int64_t)prompt.tokens.size() == completed->sink->n_prompt() &&
++        completed->tokens.size() <= kGeneratedHistoryTokens - prompt.tokens.size()) {
++        history = std::make_shared<GeneratedHistory>();
++        history->tokens.reserve(prompt.tokens.size() + completed->tokens.size());
++        history->tokens.insert(history->tokens.end(), prompt.tokens.begin(), prompt.tokens.end());
++        history->tokens.insert(history->tokens.end(), completed->tokens.begin(), completed->tokens.end());
++        history->media = generated_continuation_media(prompt);
++        history->image_mode = r.image_mode;
++        history->image_base_size = r.image_base_size;
++        history->image_size = r.image_size;
++        if (prompt.media && history->media.size() != prompt.media->items.size()) history.reset();
++    }
++    std::lock_guard guard(generated_history_mu_);
++    const auto slot = generated_history_.find(r.session_label);
++    if (slot == generated_history_.end() || !slot->second.active) return;
++    auto& entry = slot->second;
++    if (history && !entry.overlapped) entry.history = std::move(history);
++    if (!--entry.active) entry.overlapped = false;
++}
++
+ HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
+     r.peer = req.peer;
+     r.chat_scheduling = scheduled_chat(req, r);
+     if (auto no = admit(r.n_choices(), req.peer, r.shape, r.prompts.size() > 1 ? "prompt" : "n"))
+         return *no;
++    prepare_generated_history(r, false);
+     log_admitted(r);
+-    return r.stream ? streaming_completion(req, r) : blocking_completion(req, r);
++    if (!r.stream) return blocking_completion(req, r);
++    auto response = streaming_completion(req, r);
++    if (r.capture_generated_history && !response.on_close) finish_generated_history(r, nullptr);
++    return response;
+ }
+ 
+ /* llama-server's native /completion: the completions parser with llama-server's prompt forms,
+diff --git a/core/server/server.h b/core/server/server.h
+--- a/core/server/server.h
++++ b/core/server/server.h
+@@ -33,6 +33,7 @@
+ #include <mutex>
+ #include <optional>
+ #include <string>
++#include <unordered_map>
+ #include <vector>
+ 
+ namespace rad {
+@@ -193,6 +194,7 @@
+     std::string kv_cache_dtype;
+     int64_t     kv_block_size = 0;
+     bool        prefix_cache = false;
++    bool        generated_token_continuation = false;
+     int64_t     prefix_cache_mib = 0;
+     int64_t     default_max_tokens = 0;     /* 0: what the context leaves (OaiLimits) */
+     int64_t     max_tokens_cap = 0;         /* 0: none */
+@@ -365,6 +367,16 @@
+     struct VideoJob;           /* videos.cpp */
+     struct ShapeJob;           /* shapes.cpp */
+     struct StreamState;
++    struct GeneratedHistory;
++    struct GeneratedHistorySlot {
++        std::shared_ptr<const GeneratedHistory> history;
++        uint64_t last_used = 0;
++        size_t active = 0;
++        bool overlapped = false;
++    };
++    std::mutex generated_history_mu_;
++    std::unordered_map<std::string, GeneratedHistorySlot> generated_history_;
++    uint64_t generated_history_clock_ = 0;
+ 
+     static UsageOut usage_of(const OaiRequest& r, const std::vector<Generation>& gens);
+     static TimingsOut timings_of(const Sink* const* sinks, size_t n, int64_t received_ns);
+@@ -375,6 +387,8 @@
+     /* ------------------------------------------------------------------ server.cpp */
+     HttpResponse handle_chat(const HttpRequest& req);
+     bool scheduled_chat(const HttpRequest& req, const OaiRequest& r) const;
++    void prepare_generated_history(OaiRequest& r, bool preview);
++    void finish_generated_history(const OaiRequest& r, const Generation* completed);
+     HttpResponse handle_cache_preview(const HttpRequest& req);
+     HttpResponse handle_warm_tool_grammar(const HttpRequest& req);
+     HttpResponse handle_prefetch_snapshot(const HttpRequest& req);
+diff --git a/tests/prefill_test.cpp b/tests/prefill_test.cpp
+--- a/tests/prefill_test.cpp
++++ b/tests/prefill_test.cpp
+@@ -3,6 +3,7 @@
+ #include "rad_test.h"
+ #include "mm/processor.h"
+ #include "server_fakes.h"
++#include "server/generated_continuation.h"
+ #include "server/oai.h"
+ #include "server/sink.h"
+ #include "sched/metrics_common.h"
+@@ -21,6 +22,35 @@
+     }
+ };
+ 
++constexpr Qwen4FrameGrammar continuation_grammar;
++
++struct ContinuationTokenizer : MergedTokenizer {
++    int32_t eos() const override { return continuation_grammar.end; }
++    std::string token_bytes(int32_t id) const override {
++        if (id == eos()) return "<|im_end|>";
++        if (id == continuation_grammar.start) return "<|im_start|>";
++        if (id == 4097) return merged;
++        return MergedTokenizer::token_bytes(id);
++    }
++    std::string reply_bytes(int32_t id) const override {
++        if (id == eos() || id == continuation_grammar.start || id == 4097) return {};
++        return token_bytes(id);
++    }
++};
++
++std::shared_ptr<mm::Item> continuation_image(uint64_t key) {
++    auto item = std::make_shared<mm::Item>();
++    item->key_hi = key;
++    item->key_lo = 10;
++    item->grid_t = item->grid_h = item->rows_h = item->n_seg = 1;
++    item->grid_w = item->rows_w = item->seg_rows = 2;
++    item->n_patch = 2;
++    item->patch_dim = 1;
++    item->expand = {7, 7};
++    item->seg_at = {0};
++    return item;
++}
++
+ PromptInput prompt_from(const MergedTokenizer& tok, const ChatRender& render) {
+     PromptInput prompt;
+     const size_t at = render.prompt.find(tok.merged);
+@@ -46,6 +76,89 @@
+ 
+ }  // namespace
+ 
++TEST(generated_continuation_replays_resegmented_history_at_exact_turn_boundary) {
++    ContinuationTokenizer tokenizer;
++    tokenizer.merged = "ABC";
++    const auto [start, end, newline, user, tool, bos] = continuation_grammar;
++    const std::vector<int32_t> previous = {'A', 'B', 'C', end};
++    PromptInput input;
++    input.tokens = {4096, end, newline, start, user, 'D', end, newline, start};
++    input.history_end = 8;
++
++    const auto splice = find_generated_continuation(tokenizer, previous, {}, input, 12);
++    REQUIRE(splice.has_value());
++    CHECK_EQ(splice->canonical_prefix_end, (size_t)2);
++    CHECK_EQ(splice->delta, (int64_t)2);
++    CHECK(!find_generated_continuation(tokenizer, previous, {}, input, 11));
++    CHECK(!find_generated_continuation(tokenizer, {'A', 'D', 'C', end}, {}, input, 12));
++    CHECK(!find_generated_continuation(tokenizer, {4097, end}, {}, input, 12));
++    CHECK(!find_generated_continuation(tokenizer, {'A', 'B', 'C'}, {}, input, 12));
++
++    PromptInput no_new_turn = input;
++    no_new_turn.tokens[4] = 'a';
++    CHECK(!find_generated_continuation(tokenizer, previous, {}, no_new_turn, 12));
++    apply_generated_continuation(previous, *splice, &input);
++    CHECK(input.tokens == (std::vector<int32_t>{'A', 'B', 'C', end, newline, start, user,
++                                                'D', end, newline, start}));
++    CHECK_EQ(input.history_end, (int64_t)10);
++}
++
++TEST(generated_continuation_relocates_same_picture_and_shifts_new_picture) {
++    ContinuationTokenizer tokenizer;
++    tokenizer.merged = "AB";
++    const auto [start, end, newline, user, tool, bos] = continuation_grammar;
++    const auto picture = continuation_image(2);
++    const auto next_picture = continuation_image(3);
++    PromptInput previous;
++    previous.tokens = {'A', 'B', 7, 7, 'D', end};
++    previous.media = std::make_shared<mm::PromptMedia>();
++    previous.media->items = {{picture, 2}};
++    previous.media->layout();
++    const auto identity = generated_continuation_media(previous);
++
++    PromptInput input;
++    input.tokens = {4096, 7, 7, 'D', end, newline, start, tool, 'X', 7, 7, end};
++    input.media = std::make_shared<mm::PromptMedia>();
++    input.media->items = {{continuation_image(2), 1}, {next_picture, 9}};
++    input.media->layout();
++
++    const auto match = [&] {
++        return find_generated_continuation(tokenizer, previous.tokens, identity, input, 20);
++    };
++    const auto splice = match();
++    REQUIRE(splice.has_value());
++    CHECK_EQ(splice->canonical_prefix_end, (size_t)5);
++    CHECK_EQ(splice->delta, (int64_t)1);
++
++    input.media->items[0].item->key_lo = 11;
++    CHECK(!match());
++    input.media->items[0].item->key_lo = 10;
++    input.media->items[0].item->rope_1d = true;
++    input.media->layout();
++    CHECK(!match());
++    input.media->items[0].item->rope_1d = false;
++    input.media->items[0].tok = 2;
++    input.media->layout();
++    CHECK(!match());
++    input.media->items[0].tok = 1;
++    input.media->layout();
++    REQUIRE(match().has_value());
++    input.media->rope.runs[0].item = 3;
++    CHECK(!match());
++    CHECK(generated_continuation_media(input).empty());
++    input.media->layout();
++    input.tokens[1] = 9;
++    CHECK(!match());
++    input.tokens[1] = 7;
++
++    apply_generated_continuation(previous.tokens, *splice, &input);
++    CHECK(input.tokens == (std::vector<int32_t>{'A', 'B', 7, 7, 'D', end, newline, start,
++                                                tool, 'X', 7, 7, end}));
++    CHECK_EQ(input.media->items[0].tok, 2);
++    CHECK_EQ(input.media->items[1].tok, 10);
++    CHECK(input.media->rope.run_at(2) && input.media->rope.run_at(10));
++}
++
+ TEST(request_timing_freezes_first_admission_and_separates_disk_wait_from_physical_jobs) {
+     Sink sink;
+     OaiRequest request;
+diff --git a/tests/server_test.cpp b/tests/server_test.cpp
+index b6a41a6..48e5e20 100644
+--- a/tests/server_test.cpp
++++ b/tests/server_test.cpp
+@@ -9,6 +9,7 @@
+ #include "rad_plugin.h"
+ 
+ #include "lora/slots.h"
++#include "mem/prefix.h"
+ #include "server/front.h"
+ #include "server/liveview.h"
+ #include "server/metrics.h"
+@@ -2125,6 +2126,312 @@ TEST(qwen_receipts_count_sampled_pieces_and_use_producer_times_for_buffered_call
+     run(true);
+ }
+ 
++TEST(qwen4_chat_continuation_uses_generated_ids_at_actual_admission) {
++    struct MergeTokenizer : FakeTokenizer {
++        enum : int32_t { merged = 256, newline = 198, user = 846, start = 248045, end = 248046 };
++        std::vector<int32_t> encode(const std::string& text, bool, bool parse_special) const override {
++            std::vector<int32_t> ids;
++            const std::string_view bytes(text);
++            for (size_t i = 0; i < bytes.size();) {
++                if (parse_special && bytes.substr(i).starts_with("<|im_start|>")) {
++                    ids.push_back(start);
++                    i += std::string_view("<|im_start|>").size();
++                } else if (parse_special && bytes.substr(i).starts_with("<|im_end|>")) {
++                    ids.push_back(end);
++                    i += std::string_view("<|im_end|>").size();
++                } else if (bytes.substr(i).starts_with("user")) {
++                    ids.push_back(user);
++                    i += 4;
++                } else if (bytes.substr(i).starts_with("ab")) {
++                    ids.push_back(merged);
++                    i += 2;
++                } else {
++                    ids.push_back(bytes[i] == '\n' ? newline : (uint8_t)bytes[i]);
++                    ++i;
++                }
++            }
++            return ids;
++        }
++        int32_t eos() const override { return end; }
++        VocabInfo vocab_info() const override {
++            auto info = FakeTokenizer::vocab_info();
++            info.n_tokens = 248077;
++            info.eos = end;
++            info.kind = "bpe";
++            return info;
++        }
++        std::string token_bytes(int32_t id) const override {
++            if (id == start) return "<|im_start|>";
++            if (id == end) return "<|im_end|>";
++            if (id == newline) return "\n";
++            if (id == user) return "user";
++            if (id == merged) return "ab";
++            return FakeTokenizer::token_bytes(id);
++        }
++        std::string reply_bytes(int32_t id) const override {
++            return id == start || id == end ? std::string{} : token_bytes(id);
++        }
++        struct Detok : IDetokenizer {
++            const ITokenizer& tok;
++            std::string raw;
++            explicit Detok(const ITokenizer& t) : tok(t) {}
++            std::string push(int32_t id) override {
++                auto bytes = tok.reply_bytes(id);
++                raw += bytes;
++                return bytes;
++            }
++            std::optional<std::string_view> sampled_text() const override { return raw; }
++            std::string flush() override { return {}; }
++        };
++        std::unique_ptr<IDetokenizer> detokenizer(const std::vector<std::string>&,
++                                                const std::vector<std::string>&) const override {
++            return std::make_unique<Detok>(*this);
++        }
++    } tok;
++    struct QwenFrameTemplate : FakeChatTemplate {
++        int apply(const json& messages, const json&, const ChatRenderOptions& opts,
++                  ChatRender* out, std::string*) const override {
++            for (const auto& message : messages) {
++                out->prompt += "<|im_start|>" + message.at("role").get<std::string>() + "\n";
++                const auto& content = message.at("content");
++                if (content.is_string()) out->prompt += content.get<std::string>();
++                else for (const auto& part : content) out->prompt += part.at("text").get<std::string>();
++                out->prompt += "<|im_end|>\n";
++            }
++            if (opts.add_generation_prompt) {
++                out->generation_prompt = "<|im_start|>assistant\n";
++                out->prompt += out->generation_prompt;
++            }
++            return RAD_OK;
++        }
++    } chat;
++    struct Images : FakeMultimodal {
++        int prepare(MediaKind kind, const std::vector<uint8_t>& bytes, const MediaOpts& options,
++                    std::shared_ptr<mm::Item>* out, std::string* why) override {
++            const int status = FakeMultimodal::prepare(kind, bytes, options, out, why);
++            auto& item = **out;
++            item.expand = {601, 602};
++            item.seg_at = {0};
++            item.n_seg = item.grid_t = item.grid_h = item.rows_h = 1;
++            item.seg_rows = item.grid_w = item.rows_w = 2;
++            item.n_patch = 2;
++            item.patch_dim = 1;
++            item.pixels = {bytes.at(0), bytes.at(1)};
++            item.key_hi = 1 + bytes.at(0);
++            item.key_lo = 1 + bytes.at(1);
++            return status;
++        }
++    } images;
++    struct Scheduler : FakeScheduler {
++        mutable std::vector<int32_t> preview;
++        mutable mm::PromptMedia preview_media;
++        int preview_prefix(const std::vector<int32_t>& prompt, PrefixPreview* result,
++                           const std::string&, const mm::PromptMedia* media) const override {
++            preview = prompt;
++            preview_media = media ? *media : mm::PromptMedia{};
++            result->matched_tokens = result->memory_matched_tokens = (int64_t)prompts.front().size();
++            result->ram_tokens = result->memory_matched_tokens;
++            return RAD_OK;
++        }
++    } sched;
++    sched.manual = true;
++    Front front(TransportOptions{}, 0);
++    front.set_operator_rule([](const HttpRequest& request) {
++        return local_operator(request, "127.0.0.1", {}, false);
++    });
++    Deps deps;
++    deps.sched = &sched;
++    deps.tok = &tok;
++    deps.chat = &chat;
++    deps.mm = &images;
++    deps.front = &front;
++    ServerOptions options;
++    options.model_id = "test-model";
++    options.allow_image = true;
++    options.prefix_cache = true;
++    options.generated_token_continuation = true;
++    Server server(deps, options);
++
++    const auto post = [&](const char* path, const json& body, bool foreign) {
++        HttpRequest request;
++        request.method = "POST";
++        request.path = path;
++        request.body = body.dump();
++        request.raw_peer = "127.0.0.1:50000";
++        request.headers["Host"] = "127.0.0.1:18084";
++        if (foreign) request.headers["Origin"] = "http://foreign.example";
++        return server.router().dispatch(std::move(request));
++    };
++    const auto complete = [&](const json& body, const std::vector<int32_t>& ids, Finish finish,
++                              size_t cached, bool foreign = false, std::string_view visible = "x",
++                              bool written = true) {
++        const size_t choice = sched.seen.size();
++        auto response = post("/v1/chat/completions", body, foreign);
++        REQUIRE_EQ(response.status, 200);
++        REQUIRE(response.streaming());
++        REQUIRE_EQ(sched.seen.size(), choice + 1);
++        auto* sink = sched.sink(choice);
++        sink->mark_admitted();
++        sink->set_prompt_stats((int32_t)sched.prompts[choice].size(), (int32_t)cached);
++        for (int32_t id : ids) REQUIRE(sink->push(id));
++        sched.finish(choice, finish);
++        if (!written) {
++            REQUIRE(response.on_close);
++            response.on_close = [close = std::move(response.on_close)](bool) { close(false); };
++        }
++        const auto wire = drain_sse(response);
++        REQUIRE(!wire.empty());
++        REQUIRE_EQ(wire.back(), "[DONE]");
++        json usage;
++        std::string content;
++        for (const auto& data : wire) {
++            if (data == "[DONE]") continue;
++            const auto event = json::parse(data);
++            if (event.contains("usage") && event["usage"].is_object()) usage = event["usage"];
++            for (const auto& item : event.at("choices")) {
++                const auto& delta = item.at("delta");
++                if (delta.contains("content") && delta["content"].is_string())
++                    content += delta["content"].get<std::string>();
++            }
++        }
++        REQUIRE(usage.is_object());
++        CHECK_EQ(usage.at("prompt_tokens").get<size_t>(), sched.prompts[choice].size());
++        CHECK_EQ(usage.at("completion_tokens").get<size_t>(), ids.size());
++        CHECK_EQ(usage.at("prompt_tokens_details").at("cached_tokens").get<size_t>(), cached);
++        CHECK_EQ(content, std::string(visible));
++    };
++    const auto picture = [](const char* url) {
++        return json{{"type", "image_url"}, {"image_url", {{"url", url}}}};
++    };
++    const auto input_picture = [](const char* url) {
++        return json{{"type", "input_image"}, {"image_url", url}};
++    };
++    const auto user = [](const json& text) { return json{{"role", "user"}, {"content", text}}; };
++    const auto body_for = [&](char chat_id, bool has_images) {
++        const json question = has_images ? json::array({picture("data:image/png;base64,AAAA"),
++            {{"type", "text"}, {"text", "Compare"}}, input_picture("data:image/png;base64,AQAA")}) : json("Start");
++        return json{{"model", "test-model"}, {"session_id", "coherence-" + std::string(64, chat_id)},
++                    {"stream", true}, {"stream_options", {{"include_usage", true}}},
++                    {"messages", json::array({user(question)})}};
++    };
++    const auto follow = [&](json body, const char* visible) {
++        body["messages"].push_back({{"role", "assistant"}, {"content", visible}});
++        body["messages"].push_back(user("Next"));
++        return body;
++    };
++    const std::vector<int32_t> generated{'a', 'b', MergeTokenizer::end};
++    const auto suffix = tok.encode("\n<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n", false, true);
++    const auto inspect = [&](json body) {
++        const size_t submissions = sched.seen.size();
++        body["stream"] = false;
++        const auto response = post("/v1/chat/completions/cache-preview", body, false);
++        REQUIRE_EQ(response.status, 200);
++        CHECK_EQ(json::parse(response.body).at("input_tokens").get<size_t>(), sched.preview.size());
++        CHECK_EQ(sched.seen.size(), submissions);
++    };
++    const auto check_inspected_media = [&](const mm::PromptMedia& admitted) {
++        REQUIRE(sched.preview == sched.prompts.back());
++        REQUIRE_EQ(sched.preview_media.items.size(), admitted.items.size());
++        REQUIRE_EQ(sched.preview_media.rope.runs.size(), admitted.rope.runs.size());
++        for (size_t i = 0; i < admitted.items.size(); ++i) {
++            const auto& preview = sched.preview_media.items[i];
++            const auto& actual = admitted.items[i];
++            REQUIRE(preview.item && actual.item);
++            CHECK_EQ(preview.tok, actual.tok);
++            CHECK_EQ(preview.item->key_hi, actual.item->key_hi);
++            CHECK_EQ(preview.item->key_lo, actual.item->key_lo);
++            CHECK(preview.item->expand == actual.item->expand);
++        }
++        for (size_t i = 0; i < admitted.rope.runs.size(); ++i) {
++            CHECK_EQ(sched.preview_media.rope.runs[i].tok, admitted.rope.runs[i].tok);
++        }
++    };
++    for (bool media : {false, true}) {
++        const auto request = body_for(media ? 'b' : 'a', media);
++        const size_t first = sched.seen.size();
++        complete(request, generated, Finish::Stop, 0, false, "ab");
++        const auto& submitted = sched.prompts[first];
++        auto expected = submitted;
++        expected.insert(expected.end(), generated.begin(), generated.end());
++        expected.insert(expected.end(), suffix.begin(), suffix.end());
++        auto canonical = submitted;
++        canonical.insert(canonical.end(), {MergeTokenizer::merged, MergeTokenizer::end});
++        canonical.insert(canonical.end(), suffix.begin(), suffix.end());
++        REQUIRE_EQ(expected.size(), canonical.size() + 1);
++        const auto next = follow(request, "ab");
++        inspect(next);
++        CHECK(sched.preview == expected);
++        CHECK_EQ(sched.preview_media.items.size(), media ? 2u : 0u);
++        const size_t cache_prefix = submitted.size() + 2;
++        complete(next, {'x'}, Finish::Length, 0, true);
++        CHECK(sched.prompts.back() == canonical);
++        complete(follow(request, "edited"), {'x'}, Finish::Length, 0);
++        auto edited = sched.prompts[first];
++        const auto edited_answer = tok.encode("edited<|im_end|>", false, true);
++        edited.insert(edited.end(), edited_answer.begin(), edited_answer.end());
++        edited.insert(edited.end(), suffix.begin(), suffix.end());
++        CHECK(sched.prompts.back() == edited);
++        complete(next, {'x'}, Finish::Length, cache_prefix);
++        CHECK(sched.prompts.back() == expected);
++        if (media) {
++            const auto& before = sched.seen[first].media;
++            const auto& after = sched.seen.back().media;
++            REQUIRE(before && after);
++            REQUIRE_EQ(before->items.size(), 2u);
++            REQUIRE_EQ(after->items.size(), 2u);
++            REQUIRE_EQ(before->rope.runs.size(), 2u);
++            REQUIRE_EQ(after->rope.runs.size(), 2u);
++            check_inspected_media(*after);
++            for (size_t i = 0; i < before->items.size(); ++i) {
++                CHECK_EQ(after->items[i].tok, before->items[i].tok);
++                CHECK_EQ(after->items[i].item->key_hi, before->items[i].item->key_hi);
++                CHECK_EQ(after->rope.runs[i].tok, before->rope.runs[i].tok);
++            }
++            auto changed = next;
++            const auto original = sched.preview_media;
++            changed["messages"][0]["content"][2] = input_picture("data:image/png;base64,AgEA");
++            inspect(changed);
++            REQUIRE_EQ(sched.preview_media.items.size(), 2u);
++            CHECK_EQ(sched.preview_media.items[1].tok, original.items[1].tok);
++            CHECK_EQ(sched.preview_media.items[0].item->key_hi, original.items[0].item->key_hi);
++            CHECK(sched.preview_media.items[1].item->key_hi != original.items[1].item->key_hi);
++            CHECK(sched.preview_media.items[1].item->key_lo != original.items[1].item->key_lo);
++            complete(changed, {'x'}, Finish::Length, 0);
++            CHECK(sched.prompts.back() == canonical);
++            REQUIRE(sched.seen.back().media);
++            check_inspected_media(*sched.seen.back().media);
++
++            auto another_picture = next;
++            another_picture["messages"][2]["content"] = json::array({
++                {{"type", "text"}, {"text", "Next"}}, picture("data:image/png;base64,AwAA")});
++            complete(another_picture, {'x'}, Finish::Length, 0, true);
++            const auto canonical_media = sched.seen.back().media;
++            REQUIRE(canonical_media && canonical_media->items.size() == 3u);
++            inspect(another_picture);
++            complete(another_picture, {'x'}, Finish::Length, cache_prefix);
++            const auto continued_media = sched.seen.back().media;
++            REQUIRE(continued_media && continued_media->items.size() == 3u &&
++                    continued_media->rope.runs.size() == 3u);
++            check_inspected_media(*continued_media);
++            CHECK_EQ(continued_media->items[2].tok, canonical_media->items[2].tok + 1);
++            CHECK_EQ(continued_media->rope.runs[2].tok, canonical_media->rope.runs[2].tok + 1);
++            CHECK_EQ(continued_media->items[2].item->key_hi, canonical_media->items[2].item->key_hi);
++        }
++    }
++    for (bool written : {false, true}) {
++        const auto incomplete = body_for(written ? 'c' : 'd', false);
++        const size_t first = sched.seen.size();
++        if (written) complete(incomplete, {'a', 'b'}, Finish::Length, 0, false, "ab");
++        else complete(incomplete, generated, Finish::Stop, 0, false, "ab", false);
++        complete(follow(incomplete, "ab"), {'x'}, Finish::Length, 0);
++        auto canonical = sched.prompts[first];
++        canonical.insert(canonical.end(), {MergeTokenizer::merged, MergeTokenizer::end});
++        canonical.insert(canonical.end(), suffix.begin(), suffix.end());
++        CHECK(sched.prompts.back() == canonical);
++    }
++    sched.check_reaped();
++}
++
+ /* A finished completion streams its whole text. The hold-back rules wait for bytes that may still
+  * arrive; at the end none will, so a text ending in `\` or a partial `\uXXXX` (ordinary text in a
+  * completion) must still arrive whole. With and without a stop string, since a stop list adds its

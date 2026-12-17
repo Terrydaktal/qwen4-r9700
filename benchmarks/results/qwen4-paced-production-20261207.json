@@ -1,0 +1,89 @@
+{
+  "verified_utc": "2026-12-07T01:21:06.348038+00:00",
+  "invocation": "fc0849fcb1824593b7e9e7805ad06f47",
+  "image": "docker.io/stilldeadcode/radiance@sha256:faa9d6fdc7cccf7dd180270893461c48e81061db1df3e2df60a49045daaf8f6a",
+  "hashes": {
+    "radiance": "0777636e5eeee1cc3eff16a5849e642166d1fb634e94c1c178bdfe61add6c61a",
+    "libr4d.so": "aa7baac829884c2e69460bec8081943e2738d40d857adff67f10979e28883b0e",
+    "qwen4exp_fp8.so": "d18b96dea80b239ec37f3440b4d184ff7fc81b6cd01bec7e6175395604bbfacd",
+    "radiance.yaml": "d09e34417aa8e1603be7be6b5d4afdc593aac9533dcfb8305fa5399a88aa76f3"
+  },
+  "tier_sha256": "3e99b599e6f8e3e80eb97362b09c12ed11bc57b6df11d1ae1f0202bb70183497",
+  "tier_path": "/mnt/ai-nvme/qwen/qwen4-snapshots-paced-0777636e5eeee1cc",
+  "service_unit_sha256": "fd17b4c6b8fdc0cb23cbf72fffbdf754e2e0e95aec4df8a54d7183df071a589e",
+  "writeback_marker": "foreground decode background copies limited to 32 MiB/s, one native staging batch per issue",
+  "release": "/home/lewis/.local/share/qwen-r9700/qwen4-radiance/releases/paced-0777636e5eeee1cc",
+  "rollback": "/home/lewis/.local/share/qwen-r9700/qwen4-radiance/rollback-paced-dVSUP6Mq",
+  "model": "qwen4-35b-a3b-uncensored",
+  "previous": {
+    "verified_utc": "2026-12-07T01:20:39.394730+00:00",
+    "invocation": "c7ee600110b74eb6b31460ded0a1c3f4",
+    "image": "docker.io/stilldeadcode/radiance@sha256:faa9d6fdc7cccf7dd180270893461c48e81061db1df3e2df60a49045daaf8f6a",
+    "hashes": {
+      "radiance": "7a889ea974ea8ddbc5b3fd552af5c38f39f02f4aa8e3ec8834ec4adf6a3ff7ee",
+      "libr4d.so": "8dbbcaad24b75d73f6fab93cbb57ba5df9411812276e54b10223d80014fe0257",
+      "qwen4exp_fp8.so": "d18b96dea80b239ec37f3440b4d184ff7fc81b6cd01bec7e6175395604bbfacd",
+      "radiance.yaml": "d09e34417aa8e1603be7be6b5d4afdc593aac9533dcfb8305fa5399a88aa76f3"
+    },
+    "tier_sha256": "04474789f0b16a3abd49dc38666297ba9ec9c3e2b74c5b37191fcc178574c246",
+    "tier_path": "/mnt/ai-nvme/qwen/qwen4-snapshots-segmented-7a889ea974ea8ddb",
+    "service_unit_sha256": "f25514b77e64db49896b5388bb20cc3f962a3b2ea2c2800368af094258fea744"
+  },
+  "qualification_receipt": "qwen4-assistant-prefill-20261207.json",
+  "qualifications_passed": 87,
+  "model_discovery": [
+    "qwen4-35b-a3b-uncensored"
+  ],
+  "native_fleet_policy_verified": true,
+  "live_pi_endpoint": "http://127.0.0.1:18084",
+  "live_two_turn_verification": {
+    "passed": true,
+    "checks": {
+      "request_token_accounting": true,
+      "synthetic_golden_ids_and_stops": true,
+      "rendered_parent_matches_followup": true,
+      "deep_response_end_reused": true,
+      "only_short_append_prefilled": true,
+      "followup_no_disk_wait": true,
+      "both_drafted": true
+    },
+    "parent_processed_endpoint": 4647,
+    "initial": {
+      "input": 4048,
+      "output": 600,
+      "finish": "length",
+      "cached": 0,
+      "prefilled": 4048,
+      "prompt_ids_sha256": "f644e6d81cf0ec2243a715df16c94407adea620ca2f42e6a9b079ed6ed12cfb4",
+      "output_ids_sha256": "cffa79b055fd75cdb4bbec94ea852a93ca81628a168521badae6c859cac08dc4",
+      "disk_wait_ms": 0.0,
+      "restore_submit_ms": 0.0,
+      "global_disk_read_delta": 0,
+      "drafted": 553,
+      "accepted": 525,
+      "ttft_ms": 448.51257
+    },
+    "followup": {
+      "input": 4666,
+      "output": 48,
+      "finish": "length",
+      "cached": 4647,
+      "prefilled": 19,
+      "prompt_ids_sha256": "f78b6c3043eb00ca92c0e2ca8a730a2f7e2d8448e6ceae8243fbc6b6d06f4080",
+      "output_ids_sha256": "656222767372a27f7b263cd265c7ae194d9dd588efbc674a572bfa7af69b74ef",
+      "disk_wait_ms": 0.0,
+      "restore_submit_ms": 0.0,
+      "global_disk_read_delta": 0,
+      "drafted": 63,
+      "accepted": 41,
+      "ttft_ms": 22.64244
+    }
+  },
+  "snapshot_migration": "Fresh tier for new executable and kernel identity. Old tier retained with the prior release for rollback.",
+  "installed_manifest_sha256": "828c3b2f440c757394c45f1aee7d56e9e30e6ddd307f252611568261b2ec9f48",
+  "disk_metrics_after_smoke": {
+    "prefix_disk_writes": 1180,
+    "prefix_disk_bytes_written": 189317120,
+    "prefix_disk_skipped": 0
+  }
+}

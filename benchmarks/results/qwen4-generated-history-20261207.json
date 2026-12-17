@@ -1,0 +1,121 @@
+{
+  "verified_utc": "2026-12-07T12:04:59Z",
+  "hardware": "Radeon AI PRO R9700 (gfx1201)",
+  "model": "qwen4-35b-a3b-uncensored",
+  "assembly": {
+    "upstream_source": "9daa52a91e309dd98982d2e9cb3209eae2bbc734",
+    "upstream_archive_sha256": "0b74d45c1a69ef420a25e65b86837a3d4001b2f25811decfd65dbcdcdff4cf58",
+    "patches": [
+      {
+        "file": "native.patch",
+        "sha256": "3b5e43798dff40a50907c73482cee41987814892613876bc9060e5d4d09e9337"
+      },
+      {
+        "file": "response-end-host.patch",
+        "sha256": "f4eac3729ad3bc5f04458c928ce12eb63997fda385588cd285ba36a8f6254839"
+      },
+      {
+        "file": "response-end-kernels.patch",
+        "sha256": "fa13b1503546f23328468a9171fad770774875a2d326b8ee8405344d2322d90b"
+      },
+      {
+        "file": "response-end-segmented-prefill.patch",
+        "sha256": "885446437df64460640f2c50c88d1da3ec4ae8f6d28fb95722e429f2c561ed00"
+      },
+      {
+        "file": "response-end-long-prefill.patch",
+        "sha256": "777fcfbca33fd32c3eb1ef57d1a372959db91aae7c7303c9b1f05a5a82f2c987"
+      },
+      {
+        "file": "foreground-cache-writeback.patch",
+        "sha256": "2326612700118c15f408451f5dd9219063278eac1ba967c4753c1ef4f741594c"
+      },
+      {
+        "file": "generated-token-continuation.patch",
+        "sha256": "eb5f5e145758c86fad5c84bfae79dcd1ccaeaaa73a91dc20ecf46fa9264938f6"
+      }
+    ],
+    "radiance_sha256": "d69a2dcf969863a755b52b806b875cdc667531da5d82e50a09a467519134f89f",
+    "libr4d_sha256": "aa7baac829884c2e69460bec8081943e2738d40d857adff67f10979e28883b0e",
+    "architecture_sha256": "d18b96dea80b239ec37f3440b4d184ff7fc81b6cd01bec7e6175395604bbfacd",
+    "test_profile_sha256": "50532b6f77a156ba1b5f9a5cbbce76c3bf0152cf5cac4d726edb3365910f80d3",
+    "harness_sha256": "2501659eb861127157bf0689e9fa0817651697262e60b1fe7c77a9e70bce989a",
+    "runtime_flags": {
+      "RADIANCE_QWEN4_CACHE_MATH": "split8",
+      "RADIANCE_QWEN4_SEALED_INPUT": "1",
+      "RADIANCE_QWEN4_PACE_DECODE_WRITEBACK": "1"
+    }
+  },
+  "test_scope": "Synthetic isolated requests with a fresh disk tier. The incumbent backend was restored afterwards.",
+  "result": {
+    "text": {
+      "result": "sampled_prefix_preserved",
+      "qualified_resegmentation": true,
+      "attempts": [
+        {
+          "attempt": 1,
+          "kind": "natural",
+          "parent": {
+            "input": 51,
+            "output": 151,
+            "cached": 0,
+            "finish": "stop",
+            "output_ids_sha256": "f4db80c192770dd7d527cc27f61770302b699086ac87787a7404314c3366a356",
+            "generated_history": "no_completed_history",
+            "generated_history_tokens": 0,
+            "disk_wait_ms": 0.0
+          },
+          "result": "same_bytes_different_ids"
+        }
+      ],
+      "selected_attempt": 1,
+      "canonical_prompt_tokens": 218,
+      "canonical_prompt_ids_sha256": "ac4c140c8c2dae15136a8f0c3458af358c10ffa17bb878d6df098a22d347b502",
+      "admitted_prompt_ids_sha256": "44c32a56447a3dc6e38c7907ccedb649bbb28085e0336a87a117a693bf327efb",
+      "preview_memory_matched_tokens": 201,
+      "warm": {
+        "input": 221,
+        "output": 3,
+        "cached": 201,
+        "finish": "stop",
+        "output_ids_sha256": "897d5adf81c8cab5c5f1c749513a862ce2ec28e3feb5a41dcd4892608aed617d",
+        "generated_history": "sampled_prefix_preserved",
+        "generated_history_tokens": 202,
+        "disk_wait_ms": 0.0
+      },
+      "cold_raw": {
+        "input": 221,
+        "output": 3,
+        "cached": 0,
+        "finish": "stop",
+        "output_ids_sha256": "897d5adf81c8cab5c5f1c749513a862ce2ec28e3feb5a41dcd4892608aed617d",
+        "generated_history": null,
+        "generated_history_tokens": null,
+        "disk_wait_ms": null
+      }
+    },
+    "images": {
+      "parent": {
+        "input": 327,
+        "output": 12,
+        "cached": 0,
+        "finish": "stop",
+        "output_ids_sha256": "7416385717207cca2a324a0f82bfe23c71f029bcd07d4d6d5573de0371330f76",
+        "generated_history": "no_completed_history",
+        "generated_history_tokens": 0,
+        "disk_wait_ms": 0.0
+      },
+      "warm": {
+        "input": 355,
+        "output": 12,
+        "cached": 338,
+        "finish": "stop",
+        "output_ids_sha256": "586fcc8bc3e2ad9306c24d5efab16ffa093d653bd84c00796bace83eb2ebbaec",
+        "generated_history": "already_exact",
+        "generated_history_tokens": 339,
+        "disk_wait_ms": 0.0
+      },
+      "raw_cold_parity": "raw endpoint has no image embeddings"
+    }
+  }
+}

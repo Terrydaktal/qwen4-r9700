@@ -1,0 +1,75 @@
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -1463,6 +1463,11 @@
+     if (rad_dev_set(ranks_[0]->device) < 0)
+         RAD_ERR("step loop: could not bind rank 0's device");
+     StepOut so;
++    const char* pace = std::getenv("RADIANCE_QWEN4_PACE_DECODE_WRITEBACK");
++    const bool pace_decode = pace && std::strcmp(pace, "1") == 0;
++    uint64_t next_copy_ns = 0;
++    if (pace_decode)
++        RAD_INFO("kv tiers: foreground decode background copies limited to 32 MiB/s, one native staging batch per issue");
+     int idle = 0;
+     std::vector<uint64_t> cancel;
+     /* Not in KL mode: its scored rows are copied out of the logits buffer after collection, and a
+@@ -1965,7 +1970,7 @@
+         /* The step ends here, after its draft rounds, so step timing includes them
+          * (Scheduler::step_finished). */
+         sched_.step_finished();
+-        tier_tick();
++        tier_tick(pace_decode && b->phase == RAD_PHASE_DECODE ? &next_copy_ns : nullptr);
+         loan_tick(/*idle=*/false);
+         xflex_tick(/*busy=*/true);
+         const uint64_t now = rad_mono_ns();
+@@ -2876,7 +2881,7 @@
+  * The scheduler's lock covers only the bookkeeping (planning and reporting touch rank 0's
+  * manager, the prefix cache and the index an HTTP cancel changes). Issuing and polling touch none
+  * of that, and a transfer's records stay pending while it is out. */
+-void Engine::tier_tick() {
++void Engine::tier_tick(uint64_t* next_copy_ns) {
+     Rank& lead = *ranks_[0];
+     if (!pump_ || !lead.tierx.enabled()) {
+         /* A prefill-only request on an engine with no transfer to copy it out with: no server of
+@@ -3066,12 +3071,27 @@
+         if (finish_idle_copy(false) < 0) return;
+ 
+         /* ---- the next idle writeback copy -------------------------------------------------- */
+-        if (P.copy.empty() && lead.tiers.writeback_waiting()) {
++        if (P.copy.empty() && (!next_copy_ns || now >= *next_copy_ns) && lead.tiers.writeback_waiting()) {
++            // Only new background copies during decode are paced. Keep one deadline for
++            // all ranks and sequences; charge the bytes actually selected by the planner.
++            int64_t limit = P.max_copy;
++            const int64_t pitch = lead.tiers.entry_bytes();
++            if (next_copy_ns && pitch > 0)
++                limit = std::max<int64_t>(1, P.max_copy / TierExec::kBatchesPerCopy);
+             {
+                 const auto lk = sched_.hold();
+-                lead.tiers.plan_writeback(P.max_copy, &P.copy);
+-            }
+-            if (!P.copy.empty()) issue_planned_copy(P);
++                lead.tiers.plan_writeback(limit, &P.copy);
++            }
++            if (!P.copy.empty()) {
++                if (next_copy_ns && pitch > 0) {
++                    const uint64_t bytes = static_cast<uint64_t>(pitch) * P.copy.size();
++                    constexpr uint64_t rate = 32ull << 20;
++                    // Keep full precision for small batches and avoid overflow on a large slot.
++                    *next_copy_ns = now + (bytes / rate) * 1000000000ull +
++                                    ((bytes % rate) * 1000000000ull + rate - 1) / rate;
++                }
++                issue_planned_copy(P);
++            }
+         }
+     }
+ 
+--- a/core/engine.h
++++ b/core/engine.h
+@@ -1120,7 +1120,7 @@
+     std::vector<uint64_t> done_;
+     /* The tiers' per-iteration work: collect a landed copy, start the next, make room in a full
+      * arena. Never waits on the device; the scheduler's lock covers only the bookkeeping. */
+-    void tier_tick();
++    void tier_tick(uint64_t* next_copy_ns = nullptr);
+     /* --prefix-cache-ttl, once a second, with or without the tiers (PrefixCache::expire). */
+     void expire_tick(uint64_t now_ns);
+     uint64_t expire_last_ns_ = 0;
