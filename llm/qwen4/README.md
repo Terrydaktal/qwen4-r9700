@@ -8,7 +8,7 @@ The 1,048,576-token profile uses a 262,144-token attention ring and a host mirro
 
 The cache preview submits a projected next turn to the native chat parser and checks its token prefix against the current index. It reports reusable VRAM, RAM and disk tokens plus the cold remainder. For retained images, the CPU media processor supplies the same positioned content keys used by generation. The preview reads the prefix index without running the vision encoder or loading disk pages. When the backend cannot prepare an image, Pi identifies the missing image preview in the footer. When the model unloads, its preview becomes unavailable until the model loads again. [Image cache preview](image-cache-preview.patch)
 
-The native Pi fleet policy supplies one generation slot and enables answer scheduling. Qwen4's `model-settings.json` supplies the weights path, context and cache settings used to render `radiance.yaml`. See the [profile generation and verification commands](../../../docs/DEVELOPMENT.md#add-a-model-served-by-native-radiance).
+The native Pi fleet policy supplies one generation slot and enables answer scheduling. Qwen4's `model-settings.json` supplies the weights path, context and cache settings used to render `radiance.yaml`. See the [profile generation and verification commands](../../docs/DEVELOPMENT.md#add-a-model-served-by-native-radiance).
 
 Pi can give a chat priority 1 at the next response boundary and retain that priority through tools. A confirmed tool call gives the same chat up to two seconds to submit its continuation at normal priority. The fleet exposes discovery and lease updates through `GET` and `POST /v1/chat/scheduling?model=qwen4-35b-a3b-uncensored`. Both require the fleet's operator access. Leases can be created and released while the model is unloaded. The `/stats` rows for blocked requests report the scheduling phase and the chat holding admission.
 
@@ -18,7 +18,7 @@ The service uses the [uncensored IQ4R-V4 DFlash2 bundle](https://huggingface.co/
 
 `checkpoint-draft-window-ram` saves the DFlash2 context window alongside each eligible resident checkpoint. A warm chat can reuse one more 2,048-token prefill chunk when that window is available. After a restart, a greedy disk restore selects a checkpoint far enough back to rebuild the full draft window. A later RAM hit can then use the deeper checkpoint. The disk checkpoint payload and tier fingerprint stay compatible. `draft-fixed-greedy` keeps the verification width stable during greedy decoding. Sampled requests still use the adaptive width.
 
-With `draft-window-disk.patch`, the single-rank disk tier can store up to eight recent DFlash2 windows in a private companion directory, about 41 MiB on this model. Each window is verified against the exact checkpoint identity and its own checksum before it can enable drafting on restore. An older or damaged companion leaves the ordinary checkpoint usable. Sampled admission checks independent matching checkpoints in both cache scopes for one that can rebuild the window within the existing bounded replay budget. The patch supports the edit-preview executable as a verified snapshot reference when the kernels, model and snapshot format match. [Restart qualification](../../../benchmarks/results/qwen4-draft-window-disk-20261210.json) · [Qualification script](../../../experiments/radiance-public/qualify_qwen4_draft_sidecars.py)
+With `draft-window-disk.patch`, the single-rank disk tier can store up to eight recent DFlash2 windows in a private companion directory, about 41 MiB on this model. Each window is verified against the exact checkpoint identity and its own checksum before it can enable drafting on restore. An older or damaged companion leaves the ordinary checkpoint usable. Sampled admission checks independent matching checkpoints in both cache scopes for one that can rebuild the window within the existing bounded replay budget. The patch supports the edit-preview executable as a verified snapshot reference when the kernels, model and snapshot format match. [Restart qualification](../../benchmarks/results/qwen4-draft-window-disk-20261210.json) · [Qualification script](../../experiments/radiance-public/qualify_qwen4_draft_sidecars.py)
 
 The production unit runs Radiance 2.10.1 with response-end checkpointing, paced cache writeback, and reuse of compatible text checkpoints when a screenshot is appended. It reports separate prefill token counts for a tool batch and any queued messages sent with it. It streams previews of array and object arguments for all tools as Qwen generates them. The API server runs inside Radiance. The systemd user unit and fleet policy stay on the system drive. The service uses the following release directories under `/mnt/ai-nvme/llm/qwen/`.
 
@@ -26,15 +26,15 @@ The production unit runs Radiance 2.10.1 with response-end checkpointing, paced 
 - `runtime/qwen4/releases/radiance-2.10.1-dc90f920297f4ff1/` holds the executable, four plugins and SQLite.
 - `snapshots/qwen4/radiance-2.10.1-dc90f920297f4ff1/` holds the new per-chat store.
 
-The unit verifies the seven mounted release files and checks GPU availability before startup. The plugin root masks the older libraries supplied by the container. [Release manifest](native.sha256) · [Production verification](../../../benchmarks/results/qwen4-2101-live-20261217.json)
+The unit verifies the seven mounted release files and checks GPU availability before startup. The plugin root masks the older libraries supplied by the container. [Release manifest](native.sha256) · [Production verification](../../benchmarks/results/qwen4-2101-live-20261217.json)
 
-Both backends read weights from `/mnt/ai-nvme/llm/qwen/models`. Qwen3.8 mounts `/mnt/ai-nvme/llm/qwen/snapshots/qwen3.8` directly at `/cache/snapshots` because Podman can omit nested host mounts. [Storage layout verification](../../../benchmarks/results/radiance-llm-layout-20261214.json)
+Both backends read weights from `/mnt/ai-nvme/llm/qwen/models`. Qwen3.8 mounts `/mnt/ai-nvme/llm/qwen/snapshots/qwen3.8` directly at `/cache/snapshots` because Podman can omit nested host mounts. [Storage layout verification](../../benchmarks/results/radiance-llm-layout-20261214.json)
 
-Rollback requires the previous service, native binaries and their own tier together. The previous release is `chat-traffic-52138b656ef4620a` and its store is `snapshots/qwen4/chat-snapshots-c802a6df3f681fc1/`. The 2.10.1 service does not inherit the 2.6 snapshot reference. [Previous release verification](../../../benchmarks/results/qwen4-chat-traffic-20261217.json)
+Rollback requires the previous service, native binaries and their own tier together. The previous release is `chat-traffic-52138b656ef4620a` and its store is `snapshots/qwen4/chat-snapshots-c802a6df3f681fc1/`. The 2.10.1 service does not inherit the 2.6 snapshot reference. [Previous release verification](../../benchmarks/results/qwen4-chat-traffic-20261217.json)
 
 In exact prefix-resume mode, a new checkpoint records which attention and QSA pages belong to its recurrent state. This matters when two chats share opening tokens but process them in different prefill batches. The reader follows those saved page identities. For older checkpoints it can resume a complete, unbranched chain. If the older index shows competing branches, the worker logs the ambiguity and recomputes from a safe boundary.
 
-On downgrade, the earlier worker can reopen canonical chains. A branch saved with private page identities needs the newer reader for a cache hit. The [GPU qualification probe](../../../experiments/radiance-public/qualify_qwen4_greedy_cache.py) records a cold reply and checks its token IDs after a worker restart, with separate evidence for disk and RAM reuse.
+On downgrade, the earlier worker can reopen canonical chains. A branch saved with private page identities needs the newer reader for a cache hit. The [GPU qualification probe](../../experiments/radiance-public/qualify_qwen4_greedy_cache.py) records a cold reply and checks its token IDs after a worker restart, with separate evidence for disk and RAM reuse.
 
 ## Historical Radiance 2.6 build and qualification
 
@@ -56,9 +56,9 @@ Give the candidate a fresh private snapshot directory and let it derive its fing
 
 ## Roll back to Radiance 2.5
 
-Restore the saved 2.5 unit and profile together. The unit uses image digest `sha256:8d34f9aeff9848da8b3bb7a0f5bccc69293bb238c43f9aca82286343834ce30d`, the image’s architecture and kernels, and the private tier `/mnt/ai-nvme/llm/qwen/snapshots/qwen4/dflash2-fixed.u3p75uhu`. Restore the Qwen4 Pi lifecycle entry for image ID `a523e1b97667482c5f5d848b457ffd715106284b8ae17bcb58431dee3de5e0de`. The original patch stack and build instructions are archived at `~/.local/state/qwen-r9700/diagnostics/20261206-qwen4-radiance-2.5.0-source/`. Its native patch SHA-256 is `58d4d00e3108c17652083e0ab0f6f8ed7060ec79c27c3482c22221b4d9b858be`. Use the archived executable with SHA-256 `0c814ac9f488c70c84ba9a222f80dc03db8ead5c5fda63ed90dcadbc0a1db945`. [2.5 restoration receipt](../../../benchmarks/results/qwen4-response-end-20261206.json)
+Restore the saved 2.5 unit and profile together. The unit uses image digest `sha256:8d34f9aeff9848da8b3bb7a0f5bccc69293bb238c43f9aca82286343834ce30d`, the image’s architecture and kernels, and the private tier `/mnt/ai-nvme/llm/qwen/snapshots/qwen4/dflash2-fixed.u3p75uhu`. Restore the Qwen4 Pi lifecycle entry for image ID `a523e1b97667482c5f5d848b457ffd715106284b8ae17bcb58431dee3de5e0de`. The original patch stack and build instructions are archived at `~/.local/state/qwen-r9700/diagnostics/20261206-qwen4-radiance-2.5.0-source/`. Its native patch SHA-256 is `58d4d00e3108c17652083e0ab0f6f8ed7060ec79c27c3482c22221b4d9b858be`. Use the archived executable with SHA-256 `0c814ac9f488c70c84ba9a222f80dc03db8ead5c5fda63ed90dcadbc0a1db945`. [2.5 restoration receipt](../../benchmarks/results/qwen4-response-end-20261206.json)
 
-The 2.5 disk tier uses the predecessor executable with SHA-256 `95fd320f341a3484feb1238aefea7d38a44c589438e8bb9c22e52b343db78a68` as its snapshot reference. Preserve its original modification time along with the tier, and verify the tier fingerprint `b293f68356d63c35b3b5b27b496ab1e970d276244656d15a5de43773d0790533` when restoring it. Record the absolute installed paths and hashes of the executable and reference in the service’s `native.sha256` manifest. The unit checks the manifest and uses `check-card.sh` to coordinate access to the R9700. [Disk and RAM qualification](../../../benchmarks/results/qwen4-draft-window-resolution-20261206.json)
+The 2.5 disk tier uses the predecessor executable with SHA-256 `95fd320f341a3484feb1238aefea7d38a44c589438e8bb9c22e52b343db78a68` as its snapshot reference. Preserve its original modification time along with the tier, and verify the tier fingerprint `b293f68356d63c35b3b5b27b496ab1e970d276244656d15a5de43773d0790533` when restoring it. Record the absolute installed paths and hashes of the executable and reference in the service’s `native.sha256` manifest. The unit checks the manifest and uses `check-card.sh` to coordinate access to the R9700. [Disk and RAM qualification](../../benchmarks/results/qwen4-draft-window-resolution-20261206.json)
 
 The port adds `streamed_disk_tier_test` alongside `config_test`, `kvjournal_test`, `kvdisk_test` and `mem_test`. The host-side `front_test` and `sched_test` cover lease access while cold, tool grace and completed-response handover. Pi integration coverage runs with `node --test tests/test_qwen4_telemetry.mjs` from the Coherence root.
 
@@ -89,9 +89,9 @@ git -C source apply ../priority-preemption.patch
 
 The [argument preview patch](edit-argument-previews.patch) sends provisional array and object fragments in `usage.qwen_tool_argument_previews` for single-choice Qwen Chat Completions streams with `include_usage` enabled. Pi matches each update to the response, call index, tool name and field. The first fragment resets the display parser. A clear event discards the preview at the parameter boundary or on parse fallback. Only the normal argument stream supplies values for tool execution and history.
 
-For the deployed release, follow the [production build and manifest procedure](../../../docs/RELEASE_LAYOUT.md). Stop after applying the chat snapshots patch and build the `radiance` and `kvdisk_test` targets with `RAD_PLUGIN_RUNTIME` pointing to the previous qualified structured-previews runtime. For a full rebuild include `libr4d` and `qwen4exp_fp8` and omit that variable. The remaining draft-window and priority patches in the sequence above are for experimental builds.
+For the deployed release, follow the [production build and manifest procedure](../../docs/RELEASE_LAYOUT.md). Stop after applying the chat snapshots patch and build the `radiance` and `kvdisk_test` targets with `RAD_PLUGIN_RUNTIME` pointing to the previous qualified structured-previews runtime. For a full rebuild include `libr4d` and `qwen4exp_fp8` and omit that variable. The remaining draft-window and priority patches in the sequence above are for experimental builds.
 
-Install the three matching artifacts from `build-gfx1201/` in the runtime release directory. Install `radiance.yaml` and `check-card.sh` in the matching service release directory. To create the deployed `native.sha256`, keep the digests and order in the source manifest. Resolve the profile against the service directory and the other four entries against the runtime release directory. Write those absolute paths and check the manifest with `sha256sum --strict -c native.sha256` from the service directory. The service mounts each runtime file read-only. [Qualified build and performance measurements](../../../benchmarks/results/qwen4-assistant-prefill-20261207.json)
+Install the three matching artifacts from `build-gfx1201/` in the runtime release directory. Install `radiance.yaml` and `check-card.sh` in the matching service release directory. To create the deployed `native.sha256`, keep the digests and order in the source manifest. Resolve the profile against the service directory and the other four entries against the runtime release directory. Write those absolute paths and check the manifest with `sha256sum --strict -c native.sha256` from the service directory. The service mounts each runtime file read-only. [Qualified build and performance measurements](../../benchmarks/results/qwen4-assistant-prefill-20261207.json)
 
 | Build artifact | Path in the service container |
 | --- | --- |
@@ -99,9 +99,9 @@ Install the three matching artifacts from `build-gfx1201/` in the runtime releas
 | `radiance_home/architectures/qwen4exp_fp8.so` | `/opt/radiance/share/radiance/architectures/qwen4exp_fp8.so` |
 | `radiance_home/kernels/libr4d.so` | `/opt/radiance/share/radiance/kernels/libr4d.so` |
 
-The production unit sets `RADIANCE_QWEN4_CACHE_MATH=split8`, `RADIANCE_QWEN4_SEALED_INPUT=1` and `RADIANCE_QWEN4_PACE_DECODE_WRITEBACK=1`. Its generated profile enables `checkpoint-response-end`. The split count contributes to the disk fingerprint. Start each arithmetic configuration on its own empty snapshot directory and allow the experimental worker to fingerprint its own executable and libraries. Record the artifact hashes, profile and disk fingerprint. For lower-level comparisons of short and long batches, the diagnostic kernel patch applies after `native.patch` and `response-end-host.patch` in a separate source tree. [Diagnostic patch](../../../experiments/radiance-public/patches/qwen4-response-parity.patch)
+The production unit sets `RADIANCE_QWEN4_CACHE_MATH=split8`, `RADIANCE_QWEN4_SEALED_INPUT=1` and `RADIANCE_QWEN4_PACE_DECODE_WRITEBACK=1`. Its generated profile enables `checkpoint-response-end`. The split count contributes to the disk fingerprint. Start each arithmetic configuration on its own empty snapshot directory and allow the experimental worker to fingerprint its own executable and libraries. Record the artifact hashes, profile and disk fingerprint. For lower-level comparisons of short and long batches, the diagnostic kernel patch applies after `native.patch` and `response-end-host.patch` in a separate source tree. [Diagnostic patch](../../experiments/radiance-public/patches/qwen4-response-parity.patch)
 
-Qualify resumed replies against independent cold runs of the candidate using its actual generated chat history. Compare greedy token IDs and finish reasons for ordinary replies, tool continuations, retained thinking, successive long answers and a token budget ending inside a speculative batch. Include a wholly prefilled branch and a worker restart with verified disk reuse. [Response-end qualification probe](../../../experiments/radiance-public/qualify_qwen4_response_end.py)
+Qualify resumed replies against independent cold runs of the candidate using its actual generated chat history. Compare greedy token IDs and finish reasons for ordinary replies, tool continuations, retained thinking, successive long answers and a token budget ending inside a speculative batch. Include a wholly prefilled branch and a worker restart with verified disk reuse. [Response-end qualification probe](../../experiments/radiance-public/qualify_qwen4_response_end.py)
 
 The media prefix patch keeps segmented prefill for closed text frames before the first media item. Admission, disk lookup and cache previews use the same arithmetic keys for those frames. Qualify the first screenshot after a warm text prefix on an isolated worker and save the synthetic request with `qualify_qwen4_generated_history.py --base WARM_URL --tool-image-warm screenshot.json`. Start the same candidate with an empty cache and use `--base COLD_URL --tool-image-cold screenshot.json` to compare the greedy replies.
 
@@ -109,7 +109,7 @@ Before promoting any custom kernels, measure cold prefill tokens per second and 
 
 ### Candidate promotion evidence
 
-Run the promotion verifier from the Coherence root after collecting evidence in an isolated candidate environment. The default command returns success when both receipts qualify. Use `--require cpu` for the CPU checkpoint. The verifier reads local files and reports a result for each stage. Installed profiles continue to use their existing launch verification. [Promotion verifier](../../../tools/check_pi_model_promotion.py)
+Run the promotion verifier from the Coherence root after collecting evidence in an isolated candidate environment. The default command returns success when both receipts qualify. Use `--require cpu` for the CPU checkpoint. The verifier reads local files and reports a result for each stage. Installed profiles continue to use their existing launch verification. [Promotion verifier](../../tools/check_pi_model_promotion.py)
 
 ```sh
 uv run python tools/check_pi_model_promotion.py --candidate candidate.json --cpu cpu.json --hardware hardware.json
@@ -135,7 +135,7 @@ Save `pty` and `cpu_native_build_sha256` in the `physical-pty` collector observa
 
 The hardware receipt requires `native-serving-path`, `priority-and-cancellation`, `compaction-continuity`, `cold-and-warm-continuation`, `disk-restore`, `near-limit-termination`, `disk-namespace-compatibility`, `stock-arithmetic`, `paired-performance`, and `long-tool-residency`. Image-capable profiles also need `vision-and-retained-media`. Record the following measured fields.
 
-- For `disk-restore`, `native_qualification` contains the existing qualification summary for the candidate, including `native_artifacts_sha256`, `passed`, `total`, `cases`, `failed_checks`, and `disk_and_response_end`. The gate requires the existing minimum coverage of 11 text, 11 tool, 18 thinking, 16 budget and 31 long cases. See `qualification.optimized-qualification` in the earlier qualification record for the structure. [Existing qualification record](../../../benchmarks/results/qwen4-assistant-prefill-20261207.json)
+- For `disk-restore`, `native_qualification` contains the existing qualification summary for the candidate, including `native_artifacts_sha256`, `passed`, `total`, `cases`, `failed_checks`, and `disk_and_response_end`. The gate requires the existing minimum coverage of 11 text, 11 tool, 18 thinking, 16 budget and 31 long cases. See `qualification.optimized-qualification` in the earlier qualification record for the structure. [Existing qualification record](../../benchmarks/results/qwen4-assistant-prefill-20261207.json)
 - Also for `disk-restore`, `disk_restore_control` contains separate invocation IDs in `before_restart`, `after_restart`, and `cold_control_invocation`, prompt hashes in `restored_prompt_sha256` and `cold_prompt_sha256`, full reply token ID hashes in `restored_reply_ids_sha256` and `cold_reply_ids_sha256`, and the `restored_finish` and `cold_finish` reasons. Its `observed_serving` maps every invocation ID to its `serving_config_sha256`, `weights_sha256`, `tokenizer_sha256`, `chat_template_sha256`, and `snapshot_abi_sha256`. Save actual disk reads and cache reuse in the native qualification summary.
 - For `long-tool-residency`, `resident_tool_seconds` measures a tool run exceeding 300 seconds with continuous model residency.
 - For `paired-performance`, `workloads` maps `ordinary`, `assistant-heavy`, `tool-heavy`, and, for vision models, `media-bearing` to distinct input SHA-256 digests. Key `measurements` by workload, then by performance budget, with at least three observations per metric. The verifier computes nearest-rank p95 ceilings and p05 throughput floors.
@@ -143,11 +143,11 @@ The hardware receipt requires `native-serving-path`, `priority-and-cancellation`
 
 Collect the hardware evidence on the intended R9700 and driver using the ordinary serving path. Keep the candidate state directory isolated and rehearse rollback to the previously verified profile and worker before selection.
 
-The earlier 2.5 split8 experiment passed 87 correctness checks on the R9700. One two-turn run reused 4,647 of 4,666 input tokens after a 600-token answer. A long-chat follow-up prefilled 18 tokens and returned its first token in 27 ms. On the 60,000-token synthetic coding workload, pooled decode fell from 403 to 366 tokens/s and cold time to first token rose from 6.49 to 8.44 s. [2.5 qualification and measurements](../../../benchmarks/results/qwen4-response-end-20261206.json)
+The earlier 2.5 split8 experiment passed 87 correctness checks on the R9700. One two-turn run reused 4,647 of 4,666 input tokens after a 600-token answer. A long-chat follow-up prefilled 18 tokens and returned its first token in 27 ms. On the 60,000-token synthetic coding workload, pooled decode fell from 403 to 366 tokens/s and cold time to first token rose from 6.49 to 8.44 s. [2.5 qualification and measurements](../../benchmarks/results/qwen4-response-end-20261206.json)
 
 The optimized 2.6 kernel overlaps preparation of the next 16-token GDN tile with the current tile's recurrent update. Short inputs use one group of waves. The hyperconnection kernels and quantized projections specialize the model's tensor shapes and preserve the floating-point operation order. The MoE gather assigns all eight waves in a workgroup to one token's 2,048 output channels when a batch contains at least 1,024 tokens. Smaller batches use the existing gather. All 87 response-end checks passed on the R9700. A long follow-up reused 14,879 of 14,897 tokens and returned its first token in 26 ms. A fresh worker restored 12,288 tokens from disk and reproduced the cold reply.
 
-On the 60,000-token synthetic coding workload, the original 2.6 checkpoint build took 8.42 s to prefill. The optimized build averaged 7.18 s over two fresh workers and the shipping 2.6 kernels took 6.23 s. Pooled decode was 389.8 tokens/s for the optimized build and 389.9 tokens/s for the shipping kernels in the same test window. Both checkpoint builds generated the same 3,491 token IDs and accepted the same 2,830 draft tokens. The shipping kernels generated 4,051 tokens. A separate fixed-output control compares throughput on 513 identical token IDs. Cold prefill still exceeds the shipping time, so this configuration remains opt-in. [R9700 measurements and artifact hashes](../../../benchmarks/results/qwen4-speed-recovery-20261206.json)
+On the 60,000-token synthetic coding workload, the original 2.6 checkpoint build took 8.42 s to prefill. The optimized build averaged 7.18 s over two fresh workers and the shipping 2.6 kernels took 6.23 s. Pooled decode was 389.8 tokens/s for the optimized build and 389.9 tokens/s for the shipping kernels in the same test window. Both checkpoint builds generated the same 3,491 token IDs and accepted the same 2,830 draft tokens. The shipping kernels generated 4,051 tokens. A separate fixed-output control compares throughput on 513 identical token IDs. Cold prefill still exceeds the shipping time, so this configuration remains opt-in. [R9700 measurements and artifact hashes](../../benchmarks/results/qwen4-speed-recovery-20261206.json)
 
 ### Segmented prefill for long user and tool inputs
 
@@ -157,9 +157,9 @@ For a completed user message or tool result, the worker selects 1,024-token-alig
 
 The 60,000-token coding fixture contained 55,296 rows eligible for the shipping scan. Two fresh candidate workers averaged 6.27 s for cold prefill and 398.0 tokens/s for decode. The shipping 2.6 workers averaged 6.23 s and 389.9 tokens/s. Both builds passed the coding task and produced different answers. On the separate 513-token control, both generated the same IDs and their median decode rates were 669.6 and 660.5 tokens/s respectively. The candidate passed all 87 response-end checks. Its third turn restored 16,005 of 16,023 tokens and produced its first token in 26 ms. A restarted worker recovered 12,288 tokens from disk and matched its independent cold reply. The scan changes the rounding of eligible inputs, so a cold reply can differ from the shipping build. The qualification compares each resumed reply with a full prefill of the candidate's own generated history.
 
-Prompt composition affected cold performance. One 60,000-token user message took 6.15 s on the segmented build and 6.19 s on stock. With four fifths of the same records in previous assistant answers and an empty cache, cold prefill took 6.99 s on the segmented build and 6.16 s on stock. Those assistant rows use the recurrence required to match the state captured during generation. [Per-workload results](../../../benchmarks/results/qwen4-speed-recovery-20261206.json)
+Prompt composition affected cold performance. One 60,000-token user message took 6.15 s on the segmented build and 6.19 s on stock. With four fifths of the same records in previous assistant answers and an empty cache, cold prefill took 6.99 s on the segmented build and 6.16 s on stock. Those assistant rows use the recurrence required to match the state captured during generation. [Per-workload results](../../benchmarks/results/qwen4-speed-recovery-20261206.json)
 
-Run the benchmark from the Coherence root against each isolated worker with a fresh private cache. The receipt includes the input and output token hashes, cache counts, cold prefill time, time to first token, decode throughput and DFlash2 acceptance. [Benchmark source](../../../experiments/radiance-public/benchmark_qwen4_response_end.py)
+Run the benchmark from the Coherence root against each isolated worker with a fresh private cache. The receipt includes the input and output token hashes, cache counts, cold prefill time, time to first token, decode throughput and DFlash2 acceptance. [Benchmark source](../../experiments/radiance-public/benchmark_qwen4_response_end.py)
 
 ```sh
 uv run python experiments/radiance-public/benchmark_qwen4_response_end.py --port 48346 --user-only-control --assistant-history-control --output coding-speed.json
@@ -180,7 +180,7 @@ uv run python experiments/radiance-public/benchmark_qwen4_long_history.py --port
 
 Publishing a long prefix can make tens of thousands of KV pages eligible for disk at once. The GPU gathers those pages into host slots before the disk writer can persist them. The foreground writeback patch lets the engine issue one native batch at a time during decode, with a 32 MiB/s budget for those background copies. Idle intervals and demand copies can use the full transfer size. Periodic state checkpoints continue through their existing writer. [Writeback scheduling patch](foreground-cache-writeback.patch)
 
-Production enables this scheduler behavior with `RADIANCE_QWEN4_PACE_DECODE_WRITEBACK=1`. In qualification, pacing raised immediate tool-continuation decode from 422 to 488 tokens/s and reduced greedy prose generation from 172 to 169 tokens/s. The restarted worker restored 161,792 tokens and reproduced the fixed 580-token answer. [R9700 measurements and replay checks](../../../benchmarks/results/qwen4-assistant-prefill-20261207.json)
+Production enables this scheduler behavior with `RADIANCE_QWEN4_PACE_DECODE_WRITEBACK=1`. In qualification, pacing raised immediate tool-continuation decode from 422 to 488 tokens/s and reduced greedy prose generation from 172 to 169 tokens/s. The restarted worker restored 161,792 tokens and reproduced the fixed 580-token answer. [R9700 measurements and replay checks](../../benchmarks/results/qwen4-assistant-prefill-20261207.json)
 
 ## Generated-token continuation
 
@@ -206,7 +206,7 @@ The isolated R9700 test reproduced different token sequences for the same text.
 The follow-up reused 201 tokens and prefilled 20. Its greedy reply matched a
 cold request with the same admitted IDs and zero cache hits. The separate
 two-image follow-up reused 338 tokens. Repeat the probe on a private worker and
-an empty tier. [Candidate identity and results](../../../benchmarks/results/qwen4-generated-history-20261207.json)
+an empty tier. [Candidate identity and results](../../benchmarks/results/qwen4-generated-history-20261207.json)
 
 ```sh
 uv run python experiments/radiance-public/qualify_qwen4_generated_history.py \
@@ -222,15 +222,15 @@ uv run python experiments/radiance-public/qualify_qwen4_generated_history.py \
   across that case. After a worker restart Qwen4's existing disk path restores a
   grid checkpoint. Qualify a durable token journal and exact disk endpoints
   separately with interrupted publication, eviction, and restart replay.
-  [Qwen3.8 continuation contract](../../../docs/CACHE_ROUND_DIAGNOSTICS.md#generated-token-continuation)
+  [Qwen3.8 continuation contract](../../docs/CACHE_ROUND_DIAGNOSTICS.md#generated-token-continuation)
 - Carry over same-seed sampled replay checks for cancellation during prefill, decode,
   and queueing with a waiting chat. Include varied prefill partitions and draft
   widths. Record cache rejection and termination causes before cleanup so a
-  missed capture can be distinguished from a rejected restore. [Qwen3.8 response-end checks](../../../docs/RESPONSE_END_CACHE.md)
+  missed capture can be distinguished from a rejected restore. [Qwen3.8 response-end checks](../../docs/RESPONSE_END_CACHE.md)
 - Qwen4 has response-boundary handover and stock Pi compaction. Qualify
   prefix-preserving compaction and mid-response handover as independent features.
   Both need ownership and cancellation checks for the model state they transfer.
-  [Current backend boundaries](../../../docs/DEVELOPMENT.md#model-and-backend-boundaries)
+  [Current backend boundaries](../../docs/DEVELOPMENT.md#model-and-backend-boundaries)
 
 
 ## Persistent chat snapshots
@@ -267,7 +267,7 @@ the WAL and the configured 24 GiB free-space reserve. On opening a previously
 capped store, it clears the quota without rewriting the snapshots. Insufficient
 space leaves prior manifests intact. Memory
 eviction, TTL and prefix changes do not delete another chat's objects.
-Run [explicit maintenance](../../../docs/radiance-cache-cli.md) to recover
+Run [explicit maintenance](../../docs/radiance-cache-cli.md) to recover
 unowned space. A disk snapshot contains unencrypted model state.
 
 For the first migration, use `qwen_r9700_lab.kv_snapshot.migrate(source,

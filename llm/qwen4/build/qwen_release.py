@@ -1,1 +1,1 @@
-../../../runtime/radiance/qwen4-native/qwen_release.py
+../qwen_release.py

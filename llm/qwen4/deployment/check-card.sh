@@ -1,1 +1,1 @@
-../../../runtime/radiance/qwen4-native/check-card.sh
+../check-card.sh

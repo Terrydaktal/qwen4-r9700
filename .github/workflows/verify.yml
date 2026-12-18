@@ -1,0 +1,97 @@
+name: CPU verification
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/aimgr
+          ref: ${{ vars.AIMGR_REVISION || 'main' }}
+          path: aimgr
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/qwen3.8-r9700
+          ref: ${{ vars.QWEN38_REVISION || 'main' }}
+          path: qwen3.8-r9700
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: qwen4-r9700
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/image-inference
+          ref: ${{ vars.IMAGE_INFERENCE_REVISION || 'main' }}
+          path: image-inference
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/text-inference
+          ref: ${{ vars.TEXT_INFERENCE_REVISION || 'main' }}
+          path: text-inference
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/pi-client
+          ref: ${{ vars.PI_CLIENT_REVISION || 'main' }}
+          token: ${{ github.event_name != 'pull_request' && secrets.PI_CLIENT_READ_TOKEN || github.token }}
+          path: pi-client
+          persist-credentials: false
+      - name: Connect engine and launcher integration paths
+        working-directory: ${{ github.workspace }}
+        run: python3 aimgr/tools/link_workspace.py --legacy
+      - uses: astral-sh/setup-uv@v6
+      - working-directory: inference
+        run: uv run --python 3.12 --frozen --extra cpu-tests python -m pytest -q tests/test_inference_layout.py tests/test_qwen4_residency.py tests/test_native_round_capture.py tests/test_compare_native_round_captures.py
+  native-prefill:
+    name: Native Radiance prefill, checkpoints and greedy verification (CPU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RADIANCE_COMMIT: 9daa52a91e309dd98982d2e9cb3209eae2bbc734
+      RADIANCE_ARCHIVE_SHA256: 0b74d45c1a69ef420a25e65b86837a3d4001b2f25811decfd65dbcdcdff4cf58
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/radiance.tar.gz
+          key: radiance-source-${{ env.RADIANCE_ARCHIVE_SHA256 }}
+      - name: Verify the Radiance source archive and apply the native patch stack
+        working-directory: ${{ runner.temp }}
+        run: |
+          if [[ ! -f radiance.tar.gz ]]; then
+            curl --fail --silent --show-error --location --retry 3 --max-time 180 \
+              --output radiance.tar.gz "https://codeberg.org/StillDeadcode/radiance/archive/$RADIANCE_COMMIT.tar.gz"
+          fi
+          printf '%s  radiance.tar.gz\n' "$RADIANCE_ARCHIVE_SHA256" | sha256sum --check --strict
+          mkdir radiance-source
+          tar -xzf radiance.tar.gz -C radiance-source --strip-components=1
+          for patch in native response-end-host response-end-kernels response-end-segmented-prefill \
+            response-end-long-prefill foreground-cache-writeback image-cache-preview generated-token-continuation \
+            request-ownership-and-admission media-text-prefix-cache tool-image-prefill edit-argument-previews; do
+            git -C radiance-source apply "$GITHUB_WORKSPACE/llm/qwen4/$patch.patch"
+          done
+      - name: Verify prefill receipts, checkpoint storage, streamed KV and greedy drafting
+        working-directory: ${{ runner.temp }}
+        run: |
+          cmake -S radiance-source -B radiance-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DRAD_BUILD_TESTS=ON -DRAD_WITH_HIP=OFF -DRAD_WITH_FFMPEG=OFF
+          cmake --build radiance-build --parallel 2 --target radiance prefill_test mm_test server_test front_test \
+            config_test mem_test sched_test runtime_test kvdisk_test kvjournal_test
+          radiance-build/bin/radiance --config "$GITHUB_WORKSPACE/llm/qwen4/radiance.yaml" --check
+          radiance-build/tests/prefill_test prefill_receipts_follow_text_turns_after_an_image
+          radiance-build/tests/prefill_test tool_prefill_counts_verified_image_sidecars
+          RADIANCE_QWEN4_SEALED_INPUT=1 \
+            radiance-build/tests/sched_test qwen4_media_prefix_uses_closed_text_runs_in_all_scheduler_paths
+          radiance-build/tests/mem_test qwen4_media_prefix_keeps_tagged_text_checkpoints_reusable
+          radiance-build/tests/runtime_test an_unused_stage_view_keeps_the_streamed_ring_resident
+          ctest --test-dir radiance-build --output-on-failure --no-tests=error \
+            -R '^(prefill_test|mm_test|server_test|front_test|config_test|mem_test|sched_test|kvdisk_test|kvjournal_test)$'

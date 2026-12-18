@@ -94,9 +94,11 @@ case "${!#}" in
 		[[ " $* " == *" --get "* ]] || exit 22
 		jq -cn --arg model "$FAKE_MODEL" '{model:$model,status:"cold"}'
 		printf '%s\\n' 503
+	elif [[ "$*" == *" --get "* ]]; then
+		printf '{}\\n200'
 	fi
 	;;
-*/v1/models)
+*/v1/models | */v1/chat/models[?]model=*)
     [[ $FAKE_STATUS == wrong-context ]] && context=8192 || context=1048576
     jq -cn --arg model "$FAKE_MODEL" --argjson ctx "$context" '{data:[{id:$model,max_model_len:$ctx}]}'
     ;;
@@ -201,8 +203,8 @@ sys.exit(90)
 #!/usr/bin/env bash
 [[ $FAKE_QWEN4_READY == 1 ]] || exit 1
 case "${!#}" in
-*/health) exit 0 ;;
-*/v1/models) printf '%s\\n' '{"data":[{"id":"qwen4-35b-a3b-uncensored","max_model_len":1048576}]}' ;;
+*/health) echo 200 ;;
+*/v1/models | */v1/chat/models[?]model=*) printf '%s\\n' '{"data":[{"id":"qwen4-35b-a3b-uncensored","max_model_len":1048576}]}' ;;
 */v1/chat/scheduling) echo '{"schema":"urn:qwen-r9700:chat-scheduling:v1","max_priority":1,"tool_grace_seconds":2}' ;;
 *) exit 1 ;;
 esac

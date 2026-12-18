@@ -1,1 +1,1 @@
-../../../runtime/radiance/qwen4-native/foreground-cache-writeback.patch
+../foreground-cache-writeback.patch

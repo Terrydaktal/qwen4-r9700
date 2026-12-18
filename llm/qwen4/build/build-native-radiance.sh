@@ -1,1 +1,1 @@
-../../../runtime/radiance/qwen4-native/build-native-radiance.sh
+../build-native-radiance.sh
