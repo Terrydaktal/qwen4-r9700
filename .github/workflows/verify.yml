@@ -68,7 +68,8 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           if [[ ! -f radiance.tar.gz ]]; then
-            curl --fail --silent --show-error --location --retry 3 --max-time 180 \
+            curl --fail --silent --show-error --location --retry 3 --retry-max-time 180 \
+              --connect-timeout 20 --max-time 900 \
               --output radiance.tar.gz "https://codeberg.org/StillDeadcode/radiance/archive/$RADIANCE_COMMIT.tar.gz"
           fi
           printf '%s  radiance.tar.gz\n' "$RADIANCE_ARCHIVE_SHA256" | sha256sum --check --strict
@@ -79,6 +80,8 @@ jobs:
             request-ownership-and-admission media-text-prefix-cache tool-image-prefill edit-argument-previews; do
             git -C radiance-source apply "$GITHUB_WORKSPACE/llm/qwen4/$patch.patch"
           done
+          # Keep the simulated 32 GiB device test independent of the runner's RAM.
+          git -C radiance-source apply "$GITHUB_WORKSPACE/.github/ci-memory.patch"
       - name: Verify prefill receipts, checkpoint storage, streamed KV and greedy drafting
         working-directory: ${{ runner.temp }}
         run: |
