@@ -26,7 +26,7 @@ The production unit runs Radiance 2.10.1 with response-end checkpointing, paced 
 - `runtime/qwen4/releases/radiance-2.10.1-f6ff5241ecff35e5/` holds the executable, four plugins, SQLite and the verified predecessor executable used for snapshot identity.
 - `snapshots/qwen4/radiance-2.10.1-dc90f920297f4ff1/` continues to hold the compatible per-chat store after the [parking update](upstream-2.10.1/README.md).
 
-The unit verifies the seven mounted release files and checks GPU availability before startup. The plugin root masks the older libraries supplied by the container. [Release manifest](native.sha256) · [Production verification](../../benchmarks/results/qwen4-2101-live-20261217.json)
+The unit verifies the seven mounted release files and checks GPU availability before startup. The plugin root masks the older libraries supplied by the container. [Release manifest](native.sha256) · [Production verification](qualification.json) · [Previous release](../../benchmarks/results/qwen4-2101-live-20261217.json)
 
 Both backends read weights from `/mnt/ai-nvme/llm/qwen/models`. Qwen3.8 mounts `/mnt/ai-nvme/llm/qwen/snapshots/qwen3.8` directly at `/cache/snapshots` because Podman can omit nested host mounts. [Storage layout verification](../../benchmarks/results/radiance-llm-layout-20261214.json)
 

@@ -1,0 +1,22 @@
+{
+  "release": "radiance-2.10.1-f6ff5241ecff35e5",
+  "previous_release": "radiance-2.10.1-dc90f920297f4ff1",
+  "verified_live_unit_sha256": "3231c532e7cbe5bc9edda267369c13c49dbc5c1e16478ea1ab2e64619e8aaadc",
+  "qwen4_service": "/mnt/ai-nvme/llm/qwen/services/qwen4/releases/radiance-2.10.1-f6ff5241ecff35e5",
+  "qwen4_runtime": "/mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/radiance-2.10.1-f6ff5241ecff35e5",
+  "qwen4_deployed_manifest_sha256": "7fec8b20beac2ace8bf6abf0acc08124584b48c933e537cf1f0f6bde7ad646be",
+  "build_manifest_sha256": "79591a607af35a5fb861982dfd960e8810826153b4c1760d3176c80cf5a39974",
+  "hashes": {
+    "radiance": "f6ff5241ecff35e52d5b2eb6c6bc40227f4df91909f6f9fed9111a3ba948e61d",
+    "libr4d.so": "899a2c3313a993aded3758a2c425bc7e94c12cf52ab41c3eeda4dc9d1d821096",
+    "qwen4exp_fp8.so": "08d8af27540a9aa7c17aa06a6bffebcf26191a34e7fb53073477ec28b5a5a5e1",
+    "libref.so": "fcdd299b0d926aeb19a90877a763b7ace8fb2f94f09dd88aad3bb1112f6415c3",
+    "libgeneric.so": "42497a39bb63499041aa38f1b4a5e7d59b3edfc1be80b955fde1ca481e9c9a4e",
+    "libsqlite3.so.0": "85265a9d4afca6f4b325ceb078b669c754fb881abed4cafe91ccebe9d625d975",
+    "radiance.yaml": "d09e34417aa8e1603be7be6b5d4afdc593aac9533dcfb8305fa5399a88aa76f3"
+  },
+  "snapshot_reference_sha256": "dc90f920297f4ff1e28437fa6ea2551f88ef746336ed0a11ef4d456a6b94c28f",
+  "tier_path": "/mnt/ai-nvme/llm/qwen/snapshots/qwen4/radiance-2.10.1-dc90f920297f4ff1",
+  "deployment_id": "cd7ca8e55dff68877cdf65510011d1acc26efa8ca58e2032b90b948142e9435b",
+  "fingerprint": "06cf94baf2b056ccbf1038c7daa17f7616fc304173060ddf07ff84e9a8e81e65"
+}
