@@ -1103,9 +1103,9 @@ index 9424657..bb733bd 100644
 +    if (reference[0] != '/' || ::stat(reference, &st) != 0 || !S_ISREG(st.st_mode)) return {};
 +    const char* sha = nullptr;
 +    switch (st.st_size) {
-+    case 19737776: sha = "9bb5f97a1f2426f95e4d4c18ccf2103e82ae41f4d0bd17cad24b20f2424102bb"; break;
-+    case 19870536: sha = "95fd320f341a3484feb1238aefea7d38a44c589438e8bb9c22e52b343db78a68"; break;
-+    case 21165904: sha = "814e174060312947e9c457c6c0ca4f586b321e83d3e2aa58266a4aa22e73b680"; break;
++    // Compatible 2.10.1 predecessor only. The admin park change affects
++    // device memory ownership after a park, never inference arithmetic.
++    case 23931824: sha = "dc90f920297f4ff1e28437fa6ea2551f88ef746336ed0a11ef4d456a6b94c28f"; break;
 +    default: return {};
 +    }
 +    std::ifstream input(reference, std::ios::binary);
@@ -2038,10 +2038,10 @@ index 9fd8346..0892ceb 100644
      }
      o.model_path = cfg_.model;
 diff --git a/core/fleet/fleet.cpp b/core/fleet/fleet.cpp
-index 26dee7a..816be00 100644
+index 26dee7a..e4b7436 100644
 --- a/core/fleet/fleet.cpp
 +++ b/core/fleet/fleet.cpp
-@@ -3786,7 +3786,7 @@ std::string Fleet::reload() {
+@@ -3786,7 +3786,7 @@
               * same lock hold that registers it -- no request can see it registered but unrouted. */
              front_.add(e.name, e.aliases, nf.load_timeout_ms, required, {},
                         e.cfg.control_vector_slots > 0, e.cfg.max_ctx, false, e.capabilities,
@@ -2050,7 +2050,7 @@ index 26dee7a..816be00 100644
              front_.seed_caps(e.name, caps_cache_.recall(e));
              RAD_INFO("model %s: added", e.name.c_str());
              continue;
-@@ -3809,7 +3809,7 @@ std::string Fleet::reload() {
+@@ -3809,7 +3809,7 @@
          if (live_eng) live_eng->set_front_aliases(e.aliases);
          front_.update(e.name, e.aliases, nf.load_timeout_ms, required,
                        e.cfg.control_vector_slots > 0, e.cfg.max_ctx, e.capabilities, reconfigured,
@@ -2059,7 +2059,7 @@ index 26dee7a..816be00 100644
          front_.seed_caps(e.name, caps_cache_.recall(e));
      }
      /* Virtual ids follow the file: (re)register the ones it names, drop the ones it does not. */
-@@ -3863,6 +3863,7 @@ std::string Fleet::describe(const std::string& name) {
+@@ -3863,6 +3863,7 @@
          j["priority"] = m.entry.priority;
          j["pinned"] = m.entry.pin;
          j["tp"] = m.entry.cfg.tp;
@@ -2067,7 +2067,23 @@ index 26dee7a..816be00 100644
          if (m.resident || m.parked) {
              j["cards"] = m.cards;
              const int64_t out = m.most_out();
-@@ -4681,7 +4682,7 @@ int Fleet::run() {
+@@ -4369,7 +4370,14 @@
+                     if (!unload(*m, fc_.drain_timeout_ms, "asked by the admin route"))
+                         res = "device fence prevents unload; memory remains owned";
+                 }
+-                else if (!m->parked && park(*m, {}, "asked by the admin route") < 0) res = "could not park (see the log)";
++                else {
++                    // An explicit park hands the device to a different process.
++                    // Internal fleet evictions can still recycle the spare pages.
++                    std::lock_guard<std::recursive_mutex> room(room_mu_);
++                    if (!m->parked && park(*m, {}, "asked by the admin route") < 0)
++                        res = "could not park (see the log)";
++                    if (m->parked) trim_spares(m->cards);
++                }
+                 m->op.store(kIdle);
+                 return res;
+             }, view().drain_timeout_ms + 120000);
+@@ -4681,7 +4689,7 @@
          const bool required = e.preloads(fc_.models.size());
          front_.add(e.name, e.aliases, fc_.load_timeout_ms, required, {},
                     e.cfg.control_vector_slots > 0, e.cfg.max_ctx, false, e.capabilities,

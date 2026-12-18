@@ -22,9 +22,9 @@ With `draft-window-disk.patch`, the single-rank disk tier can store up to eight 
 
 The production unit runs Radiance 2.10.1 with response-end checkpointing, paced cache writeback, and reuse of compatible text checkpoints when a screenshot is appended. It reports separate prefill token counts for a tool batch and any queued messages sent with it. It streams previews of array and object arguments for all tools as Qwen generates them. The API server runs inside Radiance. The systemd user unit and fleet policy stay on the system drive. The service uses the following release directories under `/mnt/ai-nvme/llm/qwen/`.
 
-- `services/qwen4/releases/radiance-2.10.1-dc90f920297f4ff1/` holds the generated profile, GPU preflight script and deployed checksum manifest.
-- `runtime/qwen4/releases/radiance-2.10.1-dc90f920297f4ff1/` holds the executable, four plugins and SQLite.
-- `snapshots/qwen4/radiance-2.10.1-dc90f920297f4ff1/` holds the new per-chat store.
+- `services/qwen4/releases/radiance-2.10.1-f6ff5241ecff35e5/` holds the generated profile, GPU preflight script and deployed checksum manifest.
+- `runtime/qwen4/releases/radiance-2.10.1-f6ff5241ecff35e5/` holds the executable, four plugins, SQLite and the verified predecessor executable used for snapshot identity.
+- `snapshots/qwen4/radiance-2.10.1-dc90f920297f4ff1/` continues to hold the compatible per-chat store after the [parking update](upstream-2.10.1/README.md).
 
 The unit verifies the seven mounted release files and checks GPU availability before startup. The plugin root masks the older libraries supplied by the container. [Release manifest](native.sha256) · [Production verification](../../benchmarks/results/qwen4-2101-live-20261217.json)
 

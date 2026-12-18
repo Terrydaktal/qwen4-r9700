@@ -27,9 +27,30 @@ For an isolated test, mount the new `bin/radiance` at `/opt/radiance/bin/radianc
 
 ## Live release and rollback
 
-The active release is `radiance-2.10.1-dc90f920297f4ff1`. For a separate worker, run `python3 bundle.py /path/to/new-workspace/build-gfx1201 /path/to/new-bundle` from this directory. Mount the files from this frozen payload. The script checks each copy against the manifest and refuses an existing target. Rebuilding in a directory that a worker has mounted can invalidate its open libraries. A qualification worker crashed during startup when a rebuild overlapped one trial. The isolated rerun succeeded.
+The active release is `radiance-2.10.1-f6ff5241ecff35e5`. Explicit administrative parking
+trims the driver's spare allocations under the fleet memory lock. Internal
+evictions retain the fast allocation pool. When testing a handover, use
+the driver's VRAM counter as well as the fleet view. The fleet can count
+process-private spare pages as free.
 
-The deployed unit masks the base image’s plugin directory and mounts the four pinned plugins individually. It also checks the executable, SQLite and the YAML profile. Keep the existing model, fixed greedy verification, DFlash2 adaptive window, sealed input, split8 reduction and per-chat SQLite store. Retain the previous unit with its own runtime and snapshot directory for rollback. The current/previous links are inventory pointers. Changing them alone leaves the pinned systemd unit unchanged. [Live receipt](../../../benchmarks/results/qwen4-2101-live-20261217.json)
+This build changed the administrative park path and the snapshot reference
+check. Its kernel, architecture and SQLite binaries match the predecessor.
+The deployed unit mounts a copy of the previous executable as
+`/run/coherence-snapshot-reference`. The worker verifies the exact size
+and SHA-256 of that 2.10.1 binary before using its snapshot identity.
+The old and new releases use the same disk tier, one writer at a time.
+With independent synthetic text and tool fixtures, each continuation
+recovered 2,048 tokens from disk and 4,096 after parking and restoring.
+Generated token IDs matched the original in all four cases.
+
+For a synthetic test, run `qualify_residency.py --switch-and-restore` from
+the parent directory on an idle R9700 host. It temporarily stops Qwen4,
+uses a disposable store and checks driver memory before reloading.
+A full worker stop drops warm state.
+
+For a separate worker, run `python3 bundle.py /path/to/new-workspace/build-gfx1201 /path/to/new-bundle` from this directory. Mount the files from this frozen payload. The script checks each copy against the manifest and refuses an existing target. Rebuilding in a directory that a worker has mounted can invalidate its open libraries. A qualification worker crashed during startup when a rebuild overlapped one trial. The isolated rerun succeeded.
+
+The deployed unit masks the base image’s plugin directory and mounts the four pinned plugins individually. It also checks the executable, SQLite and the YAML profile. Keep the existing model, fixed greedy verification, DFlash2 adaptive window, sealed input, split8 reduction and per-chat SQLite store. Retain the previous unit and runtime for rollback. Only releases verified against the same snapshot identity may share the tier. The current/previous links are inventory pointers. Changing them alone leaves the pinned systemd unit unchanged. [Previous live receipt](../../../benchmarks/results/qwen4-2101-live-20261217.json)
 
 ## R9700 results, 17 December 2026
 

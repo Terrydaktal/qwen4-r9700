@@ -4,23 +4,25 @@ After=network.target
 
 [Service]
 Type=exec
-WorkingDirectory=/mnt/ai-nvme/llm/qwen/services/qwen4/releases/radiance-2.10.1-dc90f920297f4ff1
-ExecStartPre=/usr/bin/python3 %h/.local/share/qwen-r9700/pi-fleet-policy/check_pi_fleet_config.py %h/.local/share/qwen-r9700/pi-fleet-policy/pi-fleet-policy.json /mnt/ai-nvme/llm/qwen/services/qwen4/releases/radiance-2.10.1-dc90f920297f4ff1/radiance.yaml
+WorkingDirectory=/mnt/ai-nvme/llm/qwen/services/qwen4/releases/radiance-2.10.1-f6ff5241ecff35e5
+ExecStartPre=/usr/bin/python3 %h/.local/share/qwen-r9700/pi-fleet-policy/check_pi_fleet_config.py %h/.local/share/qwen-r9700/pi-fleet-policy/pi-fleet-policy.json /mnt/ai-nvme/llm/qwen/services/qwen4/releases/radiance-2.10.1-f6ff5241ecff35e5/radiance.yaml
 ExecStartPre=/usr/bin/test -s /mnt/ai-nvme/llm/qwen/models/qwen4-35b-a3b-uncensored-iq4r-v4-df2/qwen4-35b-a3b-uncensored-iq4r-v4-df2.rad
-ExecStartPre=/usr/bin/sha256sum --strict --status -c /mnt/ai-nvme/llm/qwen/services/qwen4/releases/radiance-2.10.1-dc90f920297f4ff1/native.sha256
-ExecStartPre=/mnt/ai-nvme/llm/qwen/services/qwen4/releases/radiance-2.10.1-dc90f920297f4ff1/check-card.sh
+ExecStartPre=/usr/bin/sha256sum --strict --status -c /mnt/ai-nvme/llm/qwen/services/qwen4/releases/radiance-2.10.1-f6ff5241ecff35e5/native.sha256
+ExecStartPre=/mnt/ai-nvme/llm/qwen/services/qwen4/releases/radiance-2.10.1-f6ff5241ecff35e5/check-card.sh
 ExecStart=/usr/bin/podman run --rm --name qwen4-radiance --pull=never --network host \
     --device /dev/kfd --device /dev/dri/renderD128 --group-add keep-groups --ulimit memlock=-1:-1 \
-    -v /mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/radiance-2.10.1-dc90f920297f4ff1/radiance:/opt/radiance/bin/radiance:ro \
-    -v /mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/radiance-2.10.1-dc90f920297f4ff1/plugin-root:/opt/radiance/share/radiance:ro \
-    -v /mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/radiance-2.10.1-dc90f920297f4ff1/libref.so:/opt/radiance/share/radiance/kernels/libref.so:ro \
-    -v /mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/radiance-2.10.1-dc90f920297f4ff1/libgeneric.so:/opt/radiance/share/radiance/kernels/libgeneric.so:ro \
-    -v /mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/radiance-2.10.1-dc90f920297f4ff1/qwen4exp_fp8.so:/opt/radiance/share/radiance/architectures/qwen4exp_fp8.so:ro \
-    -v /mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/radiance-2.10.1-dc90f920297f4ff1/libr4d.so:/opt/radiance/share/radiance/kernels/libr4d.so:ro \
-    -v /mnt/ai-nvme/llm/qwen/services/qwen4/releases/radiance-2.10.1-dc90f920297f4ff1/radiance.yaml:/etc/radiance.yaml:ro \
+    -v /mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/radiance-2.10.1-f6ff5241ecff35e5/radiance:/opt/radiance/bin/radiance:ro \
+    -v /mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/radiance-2.10.1-f6ff5241ecff35e5/plugin-root:/opt/radiance/share/radiance:ro \
+    -v /mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/radiance-2.10.1-f6ff5241ecff35e5/libref.so:/opt/radiance/share/radiance/kernels/libref.so:ro \
+    -v /mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/radiance-2.10.1-f6ff5241ecff35e5/libgeneric.so:/opt/radiance/share/radiance/kernels/libgeneric.so:ro \
+    -v /mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/radiance-2.10.1-f6ff5241ecff35e5/qwen4exp_fp8.so:/opt/radiance/share/radiance/architectures/qwen4exp_fp8.so:ro \
+    -v /mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/radiance-2.10.1-f6ff5241ecff35e5/libr4d.so:/opt/radiance/share/radiance/kernels/libr4d.so:ro \
+    -v /mnt/ai-nvme/llm/qwen/services/qwen4/releases/radiance-2.10.1-f6ff5241ecff35e5/radiance.yaml:/etc/radiance.yaml:ro \
     -v /mnt/ai-nvme/llm/qwen/snapshots/qwen4/radiance-2.10.1-dc90f920297f4ff1:/snapshots \
     -v /mnt/ai-nvme/llm/qwen/models/qwen4-35b-a3b-uncensored-iq4r-v4-df2:/models:ro \
-    -v /mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/radiance-2.10.1-dc90f920297f4ff1/libsqlite3.so.0:/usr/lib/x86_64-linux-gnu/libsqlite3.so.0:ro \
+    -v /mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/radiance-2.10.1-f6ff5241ecff35e5/libsqlite3.so.0:/usr/lib/x86_64-linux-gnu/libsqlite3.so.0:ro \
+    -v /mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/radiance-2.10.1-f6ff5241ecff35e5/snapshot-reference:/run/coherence-snapshot-reference:ro \
+    -e COHERENCE_RADIANCE_SNAPSHOT_REFERENCE=/run/coherence-snapshot-reference \
     -e RAD_CHAT_STORE=1 \
     -e RADIANCE_QWEN4_CACHE_MATH=split8 -e RADIANCE_QWEN4_SEALED_INPUT=1 -e RADIANCE_QWEN4_PACE_DECODE_WRITEBACK=1 \
     docker.io/stilldeadcode/radiance@sha256:faa9d6fdc7cccf7dd180270893461c48e81061db1df3e2df60a49045daaf8f6a --config /etc/radiance.yaml
