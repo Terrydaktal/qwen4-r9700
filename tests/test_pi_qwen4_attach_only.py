@@ -38,13 +38,14 @@ def test_attach_only_never_starts_stops_or_swaps_a_service(tmp_path, status, max
         provider["models"][0]["id"] = profile["model"]
         models["providers"][profile["provider"]] = provider
         root = tmp_path / "source"
+        launcher_root = launcher.resolve().parents[1]
         for name in (
             "scripts/pi-qwen4-radiance", "scripts/pi_model_backend.py",
-            "src/qwen_r9700_lab/radiance_backend.py", "src/qwen_r9700_lab/__init__.py",
+            "client/aimgr_client.py", "client/worker_http.py", "client/aimgr-v1.json",
         ):
             destination = root / name
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(ROOT / name, destination)
+            shutil.copy2(launcher_root / name, destination)
         fixture_profiles = root / profiles_path.relative_to(ROOT)
         fixture_profiles.parent.mkdir(parents=True)
         fixture_profiles.write_text(json.dumps(profiles))
